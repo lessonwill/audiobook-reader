@@ -85,8 +85,12 @@ npm run test:tts     # 无头 Chrome + 打桩语音引擎：自动推进、暂�
 构建产物是纯静态的，`dist/` 直接丢上去即可。仓库里已经准备好：
 
 - `public/_headers`：带 hash 的资源永久缓存，`index.html` / `sw.js` 不缓存（否则 PWA 更新推不下去）
-- `public/_redirects`：SPA 回退
 - `.github/workflows/deploy.yml`：push 到 `main` 自动跑解析层单测 + 构建 + 部署
+
+> **不要加 `_redirects` 的 SPA 回退规则。** 这个应用没有前端路由——打开书用的是
+> `history.pushState(state, '')`，不传 URL，地址栏始终是 `/`，不存在需要回退的深链接。
+> 而 Cloudflare 的静态资源服务本身会做 `/index`、`.html` 的规范化，`/* /index.html 200`
+> 会被判定为无限循环（`code: 100324`）导致部署直接失败。
 
 **方式一 · 在 Cloudflare 控制台连 Git（最省事，不用配密钥）**
 
