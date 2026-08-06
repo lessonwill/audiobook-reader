@@ -35,4 +35,5 @@ jobs:
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: pages deploy dist --project-name=audiobook-reader --branch=main
+          # 现在是「Worker + 静态资源」形态，配置读 wrangler.jsonc，不再走 pages deploy
+          command: deploy
