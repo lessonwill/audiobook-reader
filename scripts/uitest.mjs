@@ -15,7 +15,11 @@ const check = (name, ok, detail = '') => {
 const browser = await puppeteer.launch({
   executablePath: '/usr/bin/google-chrome',
   headless: 'new',
-  args: ['--no-sandbox', '--no-proxy-server', '--disable-dev-shm-usage'],
+  args: [
+    '--no-sandbox',
+    process.env.PROXY ? `--proxy-server=${process.env.PROXY}` : '--no-proxy-server',
+    '--disable-dev-shm-usage',
+  ],
 })
 
 const page = await browser.newPage()
@@ -154,6 +158,41 @@ try {
   await new Promise((r) => setTimeout(r, 400))
   const drawerOpen = await page.$eval('.sidebar', (e) => e.classList.contains('open'))
   check('点击 ☰ 打开目录抽屉', drawerOpen)
+
+  /* -------------------------------- PWA：只有 HTTPS 站点才注册 Service Worker */
+  if (URL_BASE.startsWith('https://')) {
+    await page.setViewport({ width: 1280, height: 860 })
+    await page.reload({ waitUntil: 'networkidle2' })
+    const sw = await page.evaluate(async () => {
+      const regs = await navigator.serviceWorker.getRegistrations()
+      return { count: regs.length, active: regs.some((r) => !!r.active) }
+    })
+    check('Service Worker 已注册并激活', sw.count > 0 && sw.active, JSON.stringify(sw))
+
+    const manifest = await page.evaluate(async () => {
+      const href = document.querySelector('link[rel=manifest]')?.href
+      if (!href) return null
+      const m = await (await fetch(href)).json()
+      return { name: m.name, icons: m.icons?.length ?? 0, display: m.display }
+    })
+    check(
+      'manifest 可用且含图标',
+      !!manifest && manifest.icons >= 2 && manifest.display === 'standalone',
+      JSON.stringify(manifest),
+    )
+
+    // 断网后应该还能从缓存把壳拉起来
+    await page.setOfflineMode(true)
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    const offlineOk = await page
+      .waitForSelector('.library', { timeout: 8000 })
+      .then(() => true)
+      .catch(() => false)
+    const offlineBooks = offlineOk ? await page.$$eval('.card', (e) => e.length) : -1
+    await page.setOfflineMode(false)
+    check('断网后仍能打开', offlineOk)
+    check('断网后书架里的书还在', offlineBooks === 2, String(offlineBooks))
+  }
 
   const errors = logs.filter((l) => l.startsWith('pageerror') || l.startsWith('error:'))
   check('控制台无报错', errors.length === 0, errors.join(' | '))
