@@ -2,7 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { getBook, getChapter, getProgress, putProgress, touchBook } from '../lib/db'
 import { EpubImageLoader } from '../lib/epub'
 import { computePercent } from '../lib/import'
-import { Speaker, ttsSupported } from '../lib/tts'
+import { RemoteSpeaker } from '../lib/remoteTts'
+import { Speaker, ttsSupported, type SpeechEngine } from '../lib/tts'
 import type { BookMeta, Chapter, Settings } from '../lib/types'
 import { WakeKeeper } from '../lib/wake'
 
@@ -54,7 +55,10 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
   const [sleepMode, setSleepMode] = useState<SleepMode>('off')
   const [sleepRemaining, setSleepRemaining] = useState(0)
 
-  const speaker = useMemo(() => new Speaker(), [])
+  // 两个引擎都常驻，切换时只换用哪一个，避免来回构造丢掉 iOS 的播放解锁
+  const browserSpeaker = useMemo(() => new Speaker(), [])
+  const cloudSpeaker = useMemo(() => new RemoteSpeaker(), [])
+  const speakerRef = useRef<SpeechEngine>(browserSpeaker)
   const wake = useMemo(() => new WakeKeeper(), [])
 
   const sentences = useMemo(
@@ -120,11 +124,11 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
   /* -------------------------------------------------- 朗读推进 */
 
   const finishBook = useCallback(() => {
-    speaker.stop()
+    speakerRef.current.stop()
     clearGap()
     setStatusBoth('idle')
     void wake.stop()
-  }, [speaker, wake, setStatusBoth])
+  }, [wake, setStatusBoth])
 
   const onChapterFinished = useCallback(() => {
     const next = chapterIndexRef.current + 1
@@ -153,7 +157,12 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
       setSentenceIndex(i)
       setStatusBoth('playing')
       void wake.start()
-      speaker.speak(list[i], settingsRef.current, {
+
+      // 云端引擎提前把下一句拉进浏览器缓存，换句时才不会卡顿
+      const ahead = list[i + 1]
+      if (ahead) speakerRef.current.prefetch?.(ahead, settingsRef.current)
+
+      speakerRef.current.speak(list[i], settingsRef.current, {
         onDone: () => {
           if (statusRef.current !== 'playing') return
           const gap = settingsRef.current.sentenceGap
@@ -169,34 +178,37 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
         },
       })
     },
-    [speaker, wake, onChapterFinished, finishBook, setStatusBoth],
+    [wake, onChapterFinished, finishBook, setStatusBoth],
   )
   startRef.current = startSentence
 
   /* -------------------------------------------------- 对外控制 */
 
   const play = useCallback(() => {
-    if (!ttsSupported()) {
-      setError('当前浏览器不支持 Web Speech 语音合成，换 Chrome / Edge / Safari 试试。')
+    // 云端引擎放的是普通音频，不依赖 Web Speech
+    if (settingsRef.current.engine === 'browser' && !ttsSupported()) {
+      setError(
+        '这个浏览器不支持 Web Speech 语音合成。可以在设置里切到「云端神经音色」，或换 Chrome / Edge / Safari。',
+      )
       return
     }
-    speaker.prime()
+    speakerRef.current.prime()
     if (statusRef.current === 'paused') {
-      speaker.resume()
+      speakerRef.current.resume()
       setStatusBoth('playing')
       void wake.start()
       return
     }
     startSentence(sentenceIndexRef.current)
-  }, [speaker, wake, startSentence, setStatusBoth])
+  }, [wake, startSentence, setStatusBoth])
 
   const pause = useCallback(() => {
     if (statusRef.current !== 'playing') return
     clearGap()
-    speaker.pause()
+    speakerRef.current.pause()
     setStatusBoth('paused')
     void wake.stop()
-  }, [speaker, wake, setStatusBoth])
+  }, [wake, setStatusBoth])
 
   const toggle = useCallback(() => {
     if (statusRef.current === 'playing') pause()
@@ -209,12 +221,12 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
       const list = sentencesRef.current
       const i = Math.max(0, Math.min(index, Math.max(list.length - 1, 0)))
       clearGap()
-      speaker.stop()
+      speakerRef.current.stop()
       sentenceIndexRef.current = i
       setSentenceIndex(i)
       if (statusRef.current === 'playing') setStatusBoth('paused')
     },
-    [speaker, setStatusBoth],
+    [setStatusBoth],
   )
 
   const jumpTo = useCallback(
@@ -255,11 +267,11 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
     (index: number, si = 0) => {
       const wasPlaying = statusRef.current === 'playing'
       clearGap()
-      speaker.stop()
+      speakerRef.current.stop()
       if (!wasPlaying) setStatusBoth('idle')
       void loadRef.current(index, si, wasPlaying)
     },
-    [speaker, setStatusBoth],
+    [setStatusBoth],
   )
 
   const nextChapter = useCallback(
@@ -275,6 +287,16 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
   const restartSentence = useCallback(() => {
     if (statusRef.current === 'playing') startSentence(sentenceIndexRef.current)
   }, [startSentence])
+
+  /* 切换朗读引擎：停掉旧引擎，正在播放的话用新引擎接着念这一句 */
+  useEffect(() => {
+    const next = settings.engine === 'cloud' ? cloudSpeaker : browserSpeaker
+    if (speakerRef.current === next) return
+    const wasPlaying = statusRef.current === 'playing'
+    speakerRef.current.stop()
+    speakerRef.current = next
+    if (wasPlaying) startSentence(sentenceIndexRef.current)
+  }, [settings.engine, browserSpeaker, cloudSpeaker, startSentence])
 
   /* -------------------------------------------------- 定时关闭 */
 
@@ -328,10 +350,10 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
     return () => {
       document.removeEventListener('visibilitychange', onVisible)
       clearGap()
-      speaker.stop()
+      speakerRef.current.stop()
       wake.dispose()
     }
-  }, [speaker, wake])
+  }, [browserSpeaker, cloudSpeaker, wake])
 
   useEffect(() => {
     return () => {

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
+import { fetchCloudVoices, RemoteSpeaker, type CloudVoice } from '../lib/remoteTts'
 import { Speaker, onVoicesReady, ttsSupported, voicesFor } from '../lib/tts'
 import type { Settings, Theme } from '../lib/types'
 
@@ -38,18 +39,54 @@ function Row({
 
 export default function SettingsPanel({ settings, onChange, onClose }: Props) {
   const [, setTick] = useState(0)
-  const speaker = useMemo(() => new Speaker(), [])
+  const browserSpeaker = useMemo(() => new Speaker(), [])
+  const cloudSpeaker = useMemo(() => new RemoteSpeaker(), [])
+
+  const [cloudVoices, setCloudVoices] = useState<CloudVoice[] | null>(null)
+  const [voiceError, setVoiceError] = useState<string | null>(null)
+  const [loadingVoices, setLoadingVoices] = useState(false)
 
   useEffect(() => onVoicesReady(() => setTick((t) => t + 1)), [])
-  useEffect(() => () => speaker.stop(), [speaker])
+  useEffect(
+    () => () => {
+      browserSpeaker.stop()
+      cloudSpeaker.stop()
+    },
+    [browserSpeaker, cloudSpeaker],
+  )
+
+  /* 云端音色列表按需拉取；改了接口地址要重新拉 */
+  useEffect(() => {
+    if (settings.engine !== 'cloud') return
+    let alive = true
+    setLoadingVoices(true)
+    setVoiceError(null)
+    fetchCloudVoices(settings.apiBase)
+      .then((v) => alive && setCloudVoices(v))
+      .catch((e: Error) => alive && setVoiceError(e.message))
+      .finally(() => alive && setLoadingVoices(false))
+    return () => {
+      alive = false
+    }
+  }, [settings.engine, settings.apiBase])
 
   const zhVoices = voicesFor('zh')
   const enVoices = voicesFor('en')
+  const cloudZh = (cloudVoices ?? []).filter((v) => v.lang === 'zh')
+  const cloudEn = (cloudVoices ?? []).filter((v) => v.lang === 'en')
+  const isCloud = settings.engine === 'cloud'
 
   const preview = () => {
-    speaker.prime()
-    speaker.speak(SAMPLE, settings, { onDone: () => {} })
+    const s = isCloud ? cloudSpeaker : browserSpeaker
+    s.prime()
+    s.speak(SAMPLE, settings, {
+      onDone: () => {},
+      onError: (m) => setVoiceError(m),
+    })
   }
+
+  const voiceLabel = (v: CloudVoice) =>
+    `${v.label}（${v.gender}${v.tags.length ? ' · ' + v.tags.slice(0, 2).join('/') : ''}）`
 
   return (
     <>
@@ -63,13 +100,126 @@ export default function SettingsPanel({ settings, onChange, onClose }: Props) {
         </header>
 
         <div className="settings-body">
-          {!ttsSupported() && (
+          <h3 className="set-group">朗读引擎</h3>
+
+          <Row label="音色来源">
+            <div className="seg">
+              <button
+                className={!isCloud ? 'on' : ''}
+                onClick={() => onChange({ engine: 'browser' })}
+              >
+                系统自带
+              </button>
+              <button
+                className={isCloud ? 'on' : ''}
+                onClick={() => onChange({ engine: 'cloud' })}
+              >
+                云端神经音色
+              </button>
+            </div>
+          </Row>
+
+          <p className="tip compact">
+            {isCloud
+              ? '用微软神经音色合成，音质接近真人，所有设备效果一致；需要联网，音频会缓存复用。'
+              : '用你设备自带的语音引擎，完全离线、零延迟，但音质取决于系统装了什么语音包。'}
+          </p>
+
+          {!isCloud && !ttsSupported() && (
             <div className="warn">
-              这个浏览器没有 Web Speech API，无法朗读。建议用 Chrome、Edge 或 Safari。
+              这个浏览器没有 Web Speech API，无法用系统音色朗读。切到「云端神经音色」即可。
             </div>
           )}
 
-          <h3 className="set-group">声音</h3>
+          {isCloud ? (
+            <>
+              {voiceError && <div className="warn">{voiceError}</div>}
+
+              <Row
+                label="中文音色"
+                hint={loadingVoices ? '加载中…' : `${cloudZh.length} 个可用`}
+              >
+                <select
+                  value={settings.cloudZhVoice}
+                  onChange={(e) => onChange({ cloudZhVoice: e.target.value })}
+                >
+                  {!cloudZh.some((v) => v.name === settings.cloudZhVoice) && (
+                    <option value={settings.cloudZhVoice}>{settings.cloudZhVoice}</option>
+                  )}
+                  {cloudZh.map((v) => (
+                    <option key={v.name} value={v.name}>
+                      {voiceLabel(v)}
+                    </option>
+                  ))}
+                </select>
+              </Row>
+
+              <Row
+                label="英文音色"
+                hint={loadingVoices ? '加载中…' : `${cloudEn.length} 个可用`}
+              >
+                <select
+                  value={settings.cloudEnVoice}
+                  onChange={(e) => onChange({ cloudEnVoice: e.target.value })}
+                >
+                  {!cloudEn.some((v) => v.name === settings.cloudEnVoice) && (
+                    <option value={settings.cloudEnVoice}>{settings.cloudEnVoice}</option>
+                  )}
+                  {cloudEn.map((v) => (
+                    <option key={v.name} value={v.name}>
+                      {voiceLabel(v)}
+                    </option>
+                  ))}
+                </select>
+              </Row>
+
+              <Row label="接口地址" hint="留空 = 与本站同源">
+                <input
+                  className="set-input"
+                  type="url"
+                  placeholder="https://…workers.dev"
+                  value={settings.apiBase}
+                  onChange={(e) => onChange({ apiBase: e.target.value.trim() })}
+                />
+              </Row>
+            </>
+          ) : (
+            <>
+              <Row label="中文音色" hint={`${zhVoices.length} 个可用`}>
+                <select
+                  value={settings.zhVoiceURI}
+                  onChange={(e) => onChange({ zhVoiceURI: e.target.value })}
+                >
+                  <option value="">自动选择</option>
+                  {zhVoices.map((v) => (
+                    <option key={v.voiceURI} value={v.voiceURI}>
+                      {v.name} ({v.lang}){v.localService ? '' : ' · 在线'}
+                    </option>
+                  ))}
+                </select>
+              </Row>
+
+              <Row label="英文音色" hint={`${enVoices.length} 个可用`}>
+                <select
+                  value={settings.enVoiceURI}
+                  onChange={(e) => onChange({ enVoiceURI: e.target.value })}
+                >
+                  <option value="">自动选择</option>
+                  {enVoices.map((v) => (
+                    <option key={v.voiceURI} value={v.voiceURI}>
+                      {v.name} ({v.lang}){v.localService ? '' : ' · 在线'}
+                    </option>
+                  ))}
+                </select>
+              </Row>
+            </>
+          )}
+
+          <button className="btn ghost wide" onClick={preview}>
+            🔊 试听当前音色
+          </button>
+
+          <h3 className="set-group">语音</h3>
 
           <Row label="语速" hint={`${settings.rate.toFixed(2)}x`}>
             <input
@@ -93,44 +243,18 @@ export default function SettingsPanel({ settings, onChange, onClose }: Props) {
             />
           </Row>
 
-          <Row label="音调" hint={settings.pitch.toFixed(1)}>
-            <input
-              type="range"
-              min={0}
-              max={2}
-              step={0.1}
-              value={settings.pitch}
-              onChange={(e) => onChange({ pitch: Number(e.target.value) })}
-            />
-          </Row>
-
-          <Row label="中文音色" hint={`${zhVoices.length} 个可用`}>
-            <select
-              value={settings.zhVoiceURI}
-              onChange={(e) => onChange({ zhVoiceURI: e.target.value })}
-            >
-              <option value="">自动选择</option>
-              {zhVoices.map((v) => (
-                <option key={v.voiceURI} value={v.voiceURI}>
-                  {v.name} ({v.lang}){v.localService ? '' : ' · 在线'}
-                </option>
-              ))}
-            </select>
-          </Row>
-
-          <Row label="英文音色" hint={`${enVoices.length} 个可用`}>
-            <select
-              value={settings.enVoiceURI}
-              onChange={(e) => onChange({ enVoiceURI: e.target.value })}
-            >
-              <option value="">自动选择</option>
-              {enVoices.map((v) => (
-                <option key={v.voiceURI} value={v.voiceURI}>
-                  {v.name} ({v.lang}){v.localService ? '' : ' · 在线'}
-                </option>
-              ))}
-            </select>
-          </Row>
+          {!isCloud && (
+            <Row label="音调" hint={settings.pitch.toFixed(1)}>
+              <input
+                type="range"
+                min={0}
+                max={2}
+                step={0.1}
+                value={settings.pitch}
+                onChange={(e) => onChange({ pitch: Number(e.target.value) })}
+              />
+            </Row>
+          )}
 
           <Row label="句间停顿" hint={`${settings.sentenceGap} ms`}>
             <input
@@ -153,10 +277,6 @@ export default function SettingsPanel({ settings, onChange, onClose }: Props) {
               <span />
             </label>
           </Row>
-
-          <button className="btn ghost wide" onClick={preview}>
-            🔊 试听当前音色
-          </button>
 
           <h3 className="set-group">版面</h3>
 
@@ -196,10 +316,13 @@ export default function SettingsPanel({ settings, onChange, onClose }: Props) {
             </div>
           </Row>
 
-          <p className="tip">
-            音色列表来自操作系统 / 浏览器：Windows 在“语音设置”里加中文语音包，macOS 在
-            “系统设置 → 辅助功能 → 朗读内容”里下载，Android/iOS 装对应 TTS 引擎后会自动出现。
-          </p>
+          {!isCloud && (
+            <p className="tip">
+              系统音色来自操作系统：Windows 在「语音设置」里加中文语音包，macOS 在
+              「系统设置 → 辅助功能 → 朗读内容」里下载增强版，Android/iOS 装对应 TTS
+              引擎或下载「增强/高级」语音后会自动出现。
+            </p>
+          )}
         </div>
       </aside>
     </>

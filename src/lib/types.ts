@@ -72,7 +72,16 @@ export interface Bookmark {
 
 export type Theme = 'light' | 'sepia' | 'dark'
 
+/** browser = 系统自带音色（离线可用）；cloud = 自家 Worker 转发的微软神经音色 */
+export type TtsEngine = 'browser' | 'cloud'
+
 export interface Settings {
+  engine: TtsEngine
+  /** 云端音色（微软 ShortName），空 = 用默认 */
+  cloudZhVoice: string
+  cloudEnVoice: string
+  /** 云端接口地址，空 = 与页面同源。本地开发指向已部署的 Worker 时才需要填 */
+  apiBase: string
   rate: number
   volume: number
   pitch: number
@@ -90,6 +99,10 @@ export interface Settings {
 }
 
 export const DEFAULT_SETTINGS: Settings = {
+  engine: 'browser',
+  cloudZhVoice: 'zh-CN-XiaoxiaoNeural',
+  cloudEnVoice: 'en-US-AriaNeural',
+  apiBase: '',
   rate: 1,
   volume: 1,
   pitch: 1,

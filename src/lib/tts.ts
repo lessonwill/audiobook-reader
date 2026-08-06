@@ -4,8 +4,32 @@ export interface VoicePrefs {
   rate: number
   volume: number
   pitch: number
+  /** 浏览器内置音色 */
   zhVoiceURI: string
   enVoiceURI: string
+  /** 云端音色（微软神经音色的 ShortName） */
+  cloudZhVoice: string
+  cloudEnVoice: string
+  /** 云端接口地址，空 = 与页面同源 */
+  apiBase: string
+}
+
+export interface SpeakHandlers {
+  onDone: () => void
+  onError?: (message: string) => void
+}
+
+/** 浏览器内置引擎和云端引擎共用的接口，播放器只认这个 */
+export interface SpeechEngine {
+  readonly speaking: boolean
+  readonly paused: boolean
+  prime(): void
+  speak(text: string, prefs: VoicePrefs, handlers: SpeakHandlers): void
+  pause(): void
+  resume(): void
+  stop(): void
+  /** 可选：提前准备下一句 */
+  prefetch?(text: string, prefs: VoicePrefs): void
 }
 
 export function ttsSupported(): boolean {
@@ -64,16 +88,11 @@ function pickVoice(lang: Lang, prefs: VoicePrefs): SpeechSynthesisVoice | null {
 
 /* --------------------------------------------------------------- 朗读引擎 */
 
-interface SpeakHandlers {
-  onDone: () => void
-  onError?: (message: string) => void
-}
-
 /**
  * 一次朗读一句。句内如果中英混排，会按语种切成多段依次朗读，
  * 但对外仍是“一句”，保证高亮/进度是句粒度。
  */
-export class Speaker {
+export class Speaker implements SpeechEngine {
   private runs: LangRun[] = []
   private runIndex = 0
   private handlers: SpeakHandlers | null = null

@@ -22,7 +22,7 @@ npm run preview
 | --- | --- |
 | 导入 | 拖拽或点选，支持 EPUB（含 EPUB2/EPUB3 目录、封面、插图）与 TXT（UTF-8 / GBK / Big5 / UTF-16 自动嗅探） |
 | 目录 | EPUB 优先读 EPUB3 `nav`，回退 NCX；TXT 按「第 N 章 / 序章 / 楔子 / Chapter N」识别，无标记时按字数分段 |
-| 朗读 | Web Speech API，按句送入引擎，播放 / 暂停 / 上一句 / 下一句 / 上一章 / 下一章 |
+| 朗读 | 两套引擎可切换：系统自带音色（离线）与云端微软神经音色；播放 / 暂停 / 上一句 / 下一句 / 上一章 / 下一章 |
 | 中英混读 | 同一句内按语种切段，中文段用中文音色、英文段用英文音色，中英音色可分别指定 |
 | 高亮 | 当前朗读句高亮，自动滚动到视野中央；点击任意句子即可从那里开始读 |
 | 定时关闭 | 15/30/45/60 分钟，或「读完本章」 |
@@ -32,15 +32,48 @@ npm run preview
 | PWA | manifest + Service Worker 离线壳，可安装到桌面 / 主屏 |
 | 快捷键 | 空格播放暂停，← → 上下句，PageUp/PageDown 翻章，Esc 关侧栏 |
 
+## 云端神经音色
+
+系统自带音色在不少设备上很机械。设置面板可以切到「云端神经音色」，改用微软 Edge 朗读的
+神经音色（晓晓 / 云希 / 云健等 14 个中文音色），音质接近真人，且所有设备表现一致。
+
+链路是 **浏览器 → 本站 Worker → 微软**。Worker 跑在 Cloudflare 边缘，出站不受访问者所在
+网络限制；接口与页面同源，没有跨域问题。免费，不需要任何 API key。
+
+```
+GET /api/tts?text=<一句话>&zh=<中文音色>&en=<英文音色>   → audio/mpeg
+GET /api/voices                                        → 可用音色列表
+```
+
+实现要点：
+
+- **协议**：Edge 朗读用的是 WebSocket，连接要带 `Sec-MS-GEC` 令牌（Windows 文件时间取 5
+  分钟整、乘 1e7、拼上固定 token 后 SHA-256）。实现在 `worker/edge-tts.ts`，与运行时无关，
+  Worker 和 Node 共用，`npm run test:edgetts` 会跟官方 Python 实现交叉验证令牌是否一致。
+- **中英混排**：仍按语种切段，各段用各自音色，多段共用一条 WebSocket，服务端把 MP3 拼成
+  一段返回。前端拿到的仍是「一句一个音频」，高亮和进度逻辑完全不用改。
+- **语速在前端用 `playbackRate` 调**，不进合成参数。这样同一句无论几倍速都共用一份缓存，
+  调速也是瞬时生效。注意 `<audio>` 加载新资源时会把 `playbackRate` 重置回
+  `defaultPlaybackRate`，两个都要设。
+- **缓存**：Worker 侧用 Cache API 按「文本+音色」缓存 30 天，浏览器侧靠 `immutable` 响应头
+  缓存。实测二次请求 1.35s → 0.03s。重读、多人读同一本书都不会重复合成。
+- **预取**：朗读第 N 句时后台 fetch 第 N+1 句，换句无缝。
+
+离线场景（Service Worker 已缓存应用壳但没网）自动退化——切回系统音色即可继续朗读。
+
 ## 架构
 
 ```
+worker/
+  index.ts     Cloudflare Worker：/api/tts 与 /api/voices，静态资源交给 assets 绑定
+  edge-tts.ts  Edge 朗读的协议实现（令牌、SSML、帧解析），运行时无关
 src/
   lib/
     epub.ts      解 zip → container.xml → OPF → spine/nav/NCX → 逐章抽块
     txt.ts       编码嗅探 + 章节识别 + 分段
     segment.ts   分句 & 中英语种切分（朗读粒度的基础）
-    tts.ts       Speaker：按句朗读、语种切段、音色选择、异常兜底
+    tts.ts       Speaker：系统音色，按句朗读、语种切段、异常兜底
+    remoteTts.ts RemoteSpeaker：云端音色，单 audio 元素 + 预取 + playbackRate 变速
     db.ts        IndexedDB：books / chapters / progress / bookmarks / kv
     import.ts    导入编排 + 全书进度计算
     wake.ts      Wake Lock + 静音音轨，防止息屏/切后台打断朗读
@@ -70,15 +103,22 @@ src/
 ## 测试
 
 ```bash
-npm run test         # 三套一起跑
-npm run test:parse   # Node + jsdom：分句、中英切分、EPUB/TXT 解析（含 GBK）
-npm run test:ui      # 无头 Chrome：导入 → 阅读 → 跳转 → 进度持久化 → 响应式
-npm run test:tts     # 无头 Chrome + 打桩语音引擎：自动推进、暂停/继续、音色切换、连读、定时
+npm run test          # 前四套一起跑
+npm run test:parse    # Node + jsdom：分句、中英切分、EPUB/TXT 解析（含 GBK）
+npm run test:edgetts  # Node：edge-tts 协议实现，令牌与官方 Python 实现交叉验证 + 真实合成
+npm run test:ui       # 无头 Chrome：导入 → 阅读 → 跳转 → 进度持久化 → 响应式 → PWA/离线
+npm run test:tts      # 无头 Chrome + 打桩语音引擎：自动推进、暂停/继续、音色切换、连读、定时
+npm run test:cloud    # 无头 Chrome + 真实 Worker：云端音色端到端（需 npm run dev:worker）
 ```
 
-`test:ui` / `test:tts` 需要先 `npm run build && npm run preview`（或设 `APP_URL` 指向已启动的服务），
-并依赖本机 `/usr/bin/google-chrome`。无头 Chrome 没有语音引擎，所以朗读状态机是用打桩的
-`speechSynthesis` 验证的——真实音色效果仍需在装有中文语音包的设备上试听。
+`test:ui` / `test:tts` 需要先起服务（`npm run build && npm run preview`，或设 `APP_URL`
+指向已部署的地址；线上跑会额外验证 Service Worker 与离线）。`test:cloud` 需要
+`npm run dev:worker` 起本地 Worker（默认 8790 端口），它会真的调微软合成再真的播出来。
+全部依赖本机 `/usr/bin/google-chrome`；外网要走代理时设 `PROXY=http://127.0.0.1:3128`。
+
+无头 Chrome 没有系统语音引擎，所以「系统自带」那条路的状态机是用打桩的 `speechSynthesis`
+验证的——真实音色听感仍需在装有中文语音包的设备上试听。云端音色那条路是真实音频，
+端到端验证过。
 
 ## 部署到 Cloudflare Pages
 

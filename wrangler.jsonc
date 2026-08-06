@@ -1,0 +1,14 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "audiobook-reader",
+  "main": "worker/index.ts",
+  "compatibility_date": "2026-08-01",
+  // 构建产物直接由边缘提供；只有 /api/* 匹配不到静态文件时才会进 Worker
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS"
+  },
+  "observability": {
+    "enabled": true
+  }
+}

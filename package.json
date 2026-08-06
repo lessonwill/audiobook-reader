@@ -11,7 +11,10 @@
     "test:parse": "npm run fixtures && tsx scripts/selftest.ts",
     "test:ui": "node scripts/uitest.mjs",
     "test:tts": "node scripts/ttstest.mjs",
-    "test": "npm run test:parse && npm run test:ui && npm run test:tts"
+    "test": "npm run test:parse && npm run test:edgetts && npm run test:ui && npm run test:tts",
+    "test:edgetts": "tsx scripts/edgetts-test.ts",
+    "test:cloud": "node scripts/cloudtts-test.mjs",
+    "dev:worker": "wrangler dev --port 8790"
   },
   "dependencies": {
     "jszip": "^3.10.1",
@@ -19,14 +22,19 @@
     "react-dom": "^18.3.1"
   },
   "devDependencies": {
+    "@cloudflare/workers-types": "^5.20260804.1",
     "@types/jsdom": "^28.0.3",
     "@types/react": "^18.3.12",
     "@types/react-dom": "^18.3.1",
+    "@types/ws": "^8.18.1",
     "@vitejs/plugin-react": "^4.3.4",
+    "https-proxy-agent": "^9.1.0",
     "jsdom": "^29.1.1",
     "puppeteer-core": "^25.5.0",
     "tsx": "^4.23.8",
     "typescript": "^5.7.2",
-    "vite": "^6.0.7"
+    "vite": "^6.0.7",
+    "wrangler": "^4.119.0",
+    "ws": "^8.21.2"
   }
 }

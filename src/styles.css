@@ -973,6 +973,20 @@ body[data-theme='dark'] .warn {
   line-height: 1.8;
   margin-top: 22px;
 }
+.tip.compact {
+  margin: 10px 0 4px;
+}
+.set-input {
+  font: inherit;
+  font-size: 13px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  color: var(--text);
+  width: 100%;
+  max-width: 210px;
+}
 
 /* ---------------------------------------------------------------- 响应式 */
 
