@@ -1,0 +1,24 @@
+{
+  "name": "我的有声书",
+  "short_name": "有声书",
+  "description": "本地 EPUB / TXT 朗读器：解析、朗读、进度全部留在浏览器里。",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#f2f1ec",
+  "theme_color": "#3f8c68",
+  "lang": "zh-CN",
+  "categories": ["books", "education", "entertainment"],
+  "icons": [
+    { "src": "./icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "./icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    {
+      "src": "./icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    { "src": "./icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}

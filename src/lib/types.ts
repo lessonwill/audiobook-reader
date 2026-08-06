@@ -1,0 +1,112 @@
+export type BookFormat = 'epub' | 'txt'
+
+export interface BookMeta {
+  id: string
+  title: string
+  author: string
+  language: string
+  format: BookFormat
+  fileName: string
+  fileSize: number
+  addedAt: number
+  lastReadAt: number
+  chapterCount: number
+  /** 目录随书目一起存，打开书时不必反序列化全部章节正文 */
+  chapterTitles: string[]
+  /** 每章的句子数，用于全书进度估算 */
+  chapterSentenceCounts: number[]
+  totalSentences: number
+}
+
+/** 完整书籍记录（含原始文件与封面），只在导入/打开时读取 */
+export interface BookRecord extends BookMeta {
+  cover?: Blob
+  file: Blob
+}
+
+export type BlockTag = 'h1' | 'h2' | 'h3' | 'p' | 'quote' | 'li' | 'pre' | 'img'
+
+export interface Block {
+  tag: BlockTag
+  /** 该块拆出的句子，按顺序 */
+  sentences: string[]
+  /** sentences[0] 在本章中的全局句序号 */
+  start: number
+  /** tag === 'img' 时为 EPUB 内部路径 */
+  src?: string
+}
+
+export interface Chapter {
+  bookId: string
+  index: number
+  title: string
+  blocks: Block[]
+  sentenceCount: number
+}
+
+/** 章节目录项 */
+export interface TocItem {
+  index: number
+  title: string
+  level: number
+}
+
+export interface Progress {
+  bookId: string
+  chapterIndex: number
+  sentenceIndex: number
+  /** 0~1，全书进度 */
+  percent: number
+  updatedAt: number
+}
+
+export interface Bookmark {
+  id: string
+  bookId: string
+  chapterIndex: number
+  chapterTitle: string
+  sentenceIndex: number
+  text: string
+  createdAt: number
+}
+
+export type Theme = 'light' | 'sepia' | 'dark'
+
+export interface Settings {
+  rate: number
+  volume: number
+  pitch: number
+  /** 中文音色 voiceURI，空 = 自动 */
+  zhVoiceURI: string
+  /** 英文音色 voiceURI，空 = 自动 */
+  enVoiceURI: string
+  fontSize: number
+  lineHeight: number
+  theme: Theme
+  /** 读完当前章后是否自动进入下一章 */
+  autoNextChapter: boolean
+  /** 句间停顿（毫秒） */
+  sentenceGap: number
+}
+
+export const DEFAULT_SETTINGS: Settings = {
+  rate: 1,
+  volume: 1,
+  pitch: 1,
+  zhVoiceURI: '',
+  enVoiceURI: '',
+  fontSize: 19,
+  lineHeight: 1.9,
+  theme: 'light',
+  autoNextChapter: true,
+  sentenceGap: 0,
+}
+
+/** 解析结果：导入流程的中间产物 */
+export interface ParsedBook {
+  title: string
+  author: string
+  language: string
+  cover?: Blob
+  chapters: { title: string; blocks: Block[] }[]
+}

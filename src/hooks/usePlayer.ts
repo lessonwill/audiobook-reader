@@ -1,0 +1,387 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { getBook, getChapter, getProgress, putProgress, touchBook } from '../lib/db'
+import { EpubImageLoader } from '../lib/epub'
+import { computePercent } from '../lib/import'
+import { Speaker, ttsSupported } from '../lib/tts'
+import type { BookMeta, Chapter, Settings } from '../lib/types'
+import { WakeKeeper } from '../lib/wake'
+
+export type PlayStatus = 'idle' | 'playing' | 'paused'
+/** 'off' 不定时；'chapter' 读完本章停；数字 = 分钟 */
+export type SleepMode = 'off' | 'chapter' | number
+
+export interface Player {
+  loading: boolean
+  error: string | null
+  clearError: () => void
+
+  titles: string[]
+  chapter: Chapter | null
+  chapterIndex: number
+  sentences: string[]
+  sentenceIndex: number
+  status: PlayStatus
+  percent: number
+
+  images: EpubImageLoader | null
+
+  play: () => void
+  pause: () => void
+  toggle: () => void
+  nextSentence: () => void
+  prevSentence: () => void
+  jumpTo: (index: number) => void
+  goToChapter: (index: number, sentenceIndex?: number) => void
+  nextChapter: () => void
+  prevChapter: () => void
+  restartSentence: () => void
+
+  sleepMode: SleepMode
+  sleepRemaining: number
+  setSleep: (mode: SleepMode) => void
+}
+
+export function usePlayer(book: BookMeta, settings: Settings): Player {
+  const titles = book.chapterTitles
+  const [chapter, setChapter] = useState<Chapter | null>(null)
+  const [chapterIndex, setChapterIndex] = useState(0)
+  const [sentenceIndex, setSentenceIndex] = useState(0)
+  const [status, setStatus] = useState<PlayStatus>('idle')
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState<string | null>(null)
+  const [images, setImages] = useState<EpubImageLoader | null>(null)
+
+  const [sleepMode, setSleepMode] = useState<SleepMode>('off')
+  const [sleepRemaining, setSleepRemaining] = useState(0)
+
+  const speaker = useMemo(() => new Speaker(), [])
+  const wake = useMemo(() => new WakeKeeper(), [])
+
+  const sentences = useMemo(
+    () => (chapter ? chapter.blocks.flatMap((b) => b.sentences) : []),
+    [chapter],
+  )
+
+  // 朗读回调链路里要拿最新值，全部走 ref，避免闭包读到旧 state
+  const sentencesRef = useRef<string[]>([])
+  const sentenceIndexRef = useRef(0)
+  const chapterIndexRef = useRef(0)
+  const statusRef = useRef<PlayStatus>('idle')
+  const settingsRef = useRef(settings)
+  const sleepModeRef = useRef<SleepMode>('off')
+  const gapTimer = useRef<number | null>(null)
+  const startRef = useRef<(index: number) => void>(() => {})
+  const loadRef = useRef<(i: number, s?: number, autoplay?: boolean) => Promise<void>>(
+    async () => {},
+  )
+
+  sentencesRef.current = sentences
+  settingsRef.current = settings
+  sleepModeRef.current = sleepMode
+
+  const setStatusBoth = useCallback((s: PlayStatus) => {
+    statusRef.current = s
+    setStatus(s)
+  }, [])
+
+  const clearGap = () => {
+    if (gapTimer.current !== null) {
+      window.clearTimeout(gapTimer.current)
+      gapTimer.current = null
+    }
+  }
+
+  /* -------------------------------------------------- 章节加载 */
+
+  const loadChapter = useCallback(
+    async (index: number, startSentence = 0, autoplay = false) => {
+      const clamped = Math.max(0, Math.min(index, book.chapterCount - 1))
+      setLoading(true)
+      const c = await getChapter(book.id, clamped)
+      setLoading(false)
+      if (!c) {
+        setError(`第 ${clamped + 1} 章读取失败`)
+        return
+      }
+      const flat = c.blocks.flatMap((b) => b.sentences)
+      sentencesRef.current = flat
+      chapterIndexRef.current = clamped
+      setChapter(c)
+      setChapterIndex(clamped)
+      const si = Math.max(0, Math.min(startSentence, Math.max(flat.length - 1, 0)))
+      sentenceIndexRef.current = si
+      setSentenceIndex(si)
+      if (autoplay) startRef.current(si)
+    },
+    [book.id, book.chapterCount],
+  )
+  loadRef.current = loadChapter
+
+  /* -------------------------------------------------- 朗读推进 */
+
+  const finishBook = useCallback(() => {
+    speaker.stop()
+    clearGap()
+    setStatusBoth('idle')
+    void wake.stop()
+  }, [speaker, wake, setStatusBoth])
+
+  const onChapterFinished = useCallback(() => {
+    const next = chapterIndexRef.current + 1
+    if (sleepModeRef.current === 'chapter') {
+      setSleepMode('off')
+      finishBook()
+      return
+    }
+    if (settingsRef.current.autoNextChapter && next < book.chapterCount) {
+      void loadRef.current(next, 0, true)
+      return
+    }
+    finishBook()
+  }, [book.chapterCount, finishBook])
+
+  const startSentence = useCallback(
+    (index: number) => {
+      clearGap()
+      const list = sentencesRef.current
+      if (index >= list.length) {
+        onChapterFinished()
+        return
+      }
+      const i = Math.max(0, index)
+      sentenceIndexRef.current = i
+      setSentenceIndex(i)
+      setStatusBoth('playing')
+      void wake.start()
+      speaker.speak(list[i], settingsRef.current, {
+        onDone: () => {
+          if (statusRef.current !== 'playing') return
+          const gap = settingsRef.current.sentenceGap
+          if (gap > 0) {
+            gapTimer.current = window.setTimeout(() => startRef.current(i + 1), gap)
+          } else {
+            startRef.current(i + 1)
+          }
+        },
+        onError: (message) => {
+          setError(message)
+          finishBook()
+        },
+      })
+    },
+    [speaker, wake, onChapterFinished, finishBook, setStatusBoth],
+  )
+  startRef.current = startSentence
+
+  /* -------------------------------------------------- 对外控制 */
+
+  const play = useCallback(() => {
+    if (!ttsSupported()) {
+      setError('当前浏览器不支持 Web Speech 语音合成，换 Chrome / Edge / Safari 试试。')
+      return
+    }
+    speaker.prime()
+    if (statusRef.current === 'paused') {
+      speaker.resume()
+      setStatusBoth('playing')
+      void wake.start()
+      return
+    }
+    startSentence(sentenceIndexRef.current)
+  }, [speaker, wake, startSentence, setStatusBoth])
+
+  const pause = useCallback(() => {
+    if (statusRef.current !== 'playing') return
+    clearGap()
+    speaker.pause()
+    setStatusBoth('paused')
+    void wake.stop()
+  }, [speaker, wake, setStatusBoth])
+
+  const toggle = useCallback(() => {
+    if (statusRef.current === 'playing') pause()
+    else play()
+  }, [play, pause])
+
+  /** 停在某一句但不朗读（暂停/未播放时的跳转） */
+  const seek = useCallback(
+    (index: number) => {
+      const list = sentencesRef.current
+      const i = Math.max(0, Math.min(index, Math.max(list.length - 1, 0)))
+      clearGap()
+      speaker.stop()
+      sentenceIndexRef.current = i
+      setSentenceIndex(i)
+      if (statusRef.current === 'playing') setStatusBoth('paused')
+    },
+    [speaker, setStatusBoth],
+  )
+
+  const jumpTo = useCallback(
+    (index: number) => {
+      if (statusRef.current === 'playing') startSentence(index)
+      else seek(index)
+    },
+    [startSentence, seek],
+  )
+
+  const nextSentence = useCallback(() => {
+    const i = sentenceIndexRef.current + 1
+    if (i >= sentencesRef.current.length) {
+      if (chapterIndexRef.current + 1 < book.chapterCount) {
+        void loadRef.current(chapterIndexRef.current + 1, 0, statusRef.current === 'playing')
+      }
+      return
+    }
+    jumpTo(i)
+  }, [book.chapterCount, jumpTo])
+
+  const prevSentence = useCallback(() => {
+    const i = sentenceIndexRef.current - 1
+    if (i < 0) {
+      if (chapterIndexRef.current > 0) {
+        void loadRef.current(
+          chapterIndexRef.current - 1,
+          Number.MAX_SAFE_INTEGER,
+          statusRef.current === 'playing',
+        )
+      }
+      return
+    }
+    jumpTo(i)
+  }, [jumpTo])
+
+  const goToChapter = useCallback(
+    (index: number, si = 0) => {
+      const wasPlaying = statusRef.current === 'playing'
+      clearGap()
+      speaker.stop()
+      if (!wasPlaying) setStatusBoth('idle')
+      void loadRef.current(index, si, wasPlaying)
+    },
+    [speaker, setStatusBoth],
+  )
+
+  const nextChapter = useCallback(
+    () => goToChapter(chapterIndexRef.current + 1),
+    [goToChapter],
+  )
+  const prevChapter = useCallback(
+    () => goToChapter(chapterIndexRef.current - 1),
+    [goToChapter],
+  )
+
+  /** 语速/音色改变后，让当前这句立刻用新设置重念 */
+  const restartSentence = useCallback(() => {
+    if (statusRef.current === 'playing') startSentence(sentenceIndexRef.current)
+  }, [startSentence])
+
+  /* -------------------------------------------------- 定时关闭 */
+
+  const setSleep = useCallback(
+    (mode: SleepMode) => {
+      setSleepMode(mode)
+      if (typeof mode === 'number') setSleepRemaining(mode * 60_000)
+      else setSleepRemaining(0)
+    },
+    [],
+  )
+
+  useEffect(() => {
+    if (typeof sleepMode !== 'number') return
+    const deadline = Date.now() + sleepMode * 60_000
+    setSleepRemaining(deadline - Date.now())
+    const timer = window.setInterval(() => {
+      const left = deadline - Date.now()
+      setSleepRemaining(Math.max(0, left))
+      if (left <= 0) {
+        window.clearInterval(timer)
+        setSleepMode('off')
+        pause()
+      }
+    }, 1000)
+    return () => window.clearInterval(timer)
+  }, [sleepMode, pause])
+
+  /* -------------------------------------------------- 初始化 / 清理 */
+
+  useEffect(() => {
+    let alive = true
+    void (async () => {
+      const [prog, rec] = await Promise.all([
+        getProgress(book.id),
+        book.format === 'epub' ? getBook(book.id) : Promise.resolve(undefined),
+      ])
+      if (!alive) return
+      if (rec?.file) setImages(new EpubImageLoader(rec.file))
+      await loadChapter(prog?.chapterIndex ?? 0, prog?.sentenceIndex ?? 0, false)
+      void touchBook(book.id)
+    })()
+    return () => {
+      alive = false
+    }
+  }, [book.id, book.format, loadChapter])
+
+  useEffect(() => {
+    const onVisible = () => void wake.refresh()
+    document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      document.removeEventListener('visibilitychange', onVisible)
+      clearGap()
+      speaker.stop()
+      wake.dispose()
+    }
+  }, [speaker, wake])
+
+  useEffect(() => {
+    return () => {
+      images?.dispose()
+    }
+  }, [images])
+
+  /* 进度落盘：节流写，避免每句一次 IndexedDB 事务 */
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void putProgress({
+        bookId: book.id,
+        chapterIndex,
+        sentenceIndex,
+        percent: computePercent(book.chapterSentenceCounts, chapterIndex, sentenceIndex),
+        updatedAt: Date.now(),
+      })
+    }, 700)
+    return () => window.clearTimeout(timer)
+  }, [book.id, book.chapterSentenceCounts, chapterIndex, sentenceIndex])
+
+  const percent = useMemo(
+    () => computePercent(book.chapterSentenceCounts, chapterIndex, sentenceIndex),
+    [book.chapterSentenceCounts, chapterIndex, sentenceIndex],
+  )
+
+  return {
+    loading,
+    error,
+    clearError: () => setError(null),
+    titles,
+    chapter,
+    chapterIndex,
+    sentences,
+    sentenceIndex,
+    status,
+    percent,
+    images,
+    play,
+    pause,
+    toggle,
+    nextSentence,
+    prevSentence,
+    jumpTo,
+    goToChapter,
+    nextChapter,
+    prevChapter,
+    restartSentence,
+    sleepMode,
+    sleepRemaining,
+    setSleep,
+  }
+}
