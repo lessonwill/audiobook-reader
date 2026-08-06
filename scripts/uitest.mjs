@@ -160,8 +160,13 @@ try {
   await new Promise((r) => setTimeout(r, 400))
   const drawerOpen = await page.$eval('.sidebar', (e) => e.classList.contains('open'))
   check('点击 ☰ 打开目录抽屉', drawerOpen)
+  // 抽屉关闭有 0.25s 过渡，且它的 z-index 高于播放条，动画没走完会盖住菜单。
+  // 死等固定毫秒会抖，直接等它真正滑出视口。
   await page.keyboard.press('Escape')
-  await new Promise((r) => setTimeout(r, 350))
+  await page.waitForFunction(
+    () => document.querySelector('.sidebar').getBoundingClientRect().right <= 0,
+    { timeout: 3000 },
+  )
 
   // 最窄的屏幕最容易出问题，菜单检查放在 320px 做
   await page.setViewport({ width: 320, height: 720 })
@@ -186,10 +191,12 @@ try {
         clickable: !!hit && (hit === item || item.contains(hit) || el.contains(hit)),
         rect: `${Math.round(r.left)},${Math.round(r.top)} ${Math.round(r.width)}x${Math.round(r.height)}`,
         vw: innerWidth,
+        // 失败时要一眼看出是谁挡住了
+        hit: hit ? `${hit.tagName}.${hit.className}` : 'null',
       }
     })
     check(`窄屏「${name}」菜单未超出屏幕`, m.inViewport, `${m.rect} 视口宽${m.vw}`)
-    check(`窄屏「${name}」菜单可点击（未被裁剪）`, m.clickable, m.rect)
+    check(`窄屏「${name}」菜单可点击（未被裁剪）`, m.clickable, `命中 ${m.hit}`)
     await page.keyboard.press('Escape')
     await new Promise((r) => setTimeout(r, 200))
   }
