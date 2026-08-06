@@ -160,6 +160,39 @@ try {
   await new Promise((r) => setTimeout(r, 400))
   const drawerOpen = await page.$eval('.sidebar', (e) => e.classList.contains('open'))
   check('点击 ☰ 打开目录抽屉', drawerOpen)
+  await page.keyboard.press('Escape')
+  await new Promise((r) => setTimeout(r, 350))
+
+  // 最窄的屏幕最容易出问题，菜单检查放在 320px 做
+  await page.setViewport({ width: 320, height: 720 })
+  await new Promise((r) => setTimeout(r, 300))
+
+  // 弹出菜单向上展开，容易被播放条的 overflow 裁掉，或超出屏幕右缘
+  for (const [name, title] of [
+    ['语速', '语速'],
+    ['定时关闭', '定时关闭'],
+  ]) {
+    await page.click(`button[title="${title}"]`)
+    await page.waitForSelector('.pop-menu', { timeout: 3000 })
+    await new Promise((r) => setTimeout(r, 200))
+    const m = await page.$eval('.pop-menu', (el) => {
+      const r = el.getBoundingClientRect()
+      const item = el.querySelector('.menu-item')
+      const ir = item.getBoundingClientRect()
+      // 菜单项中心点上真正命中的是谁？被裁剪的话会命中别的元素
+      const hit = document.elementFromPoint(ir.left + ir.width / 2, ir.top + ir.height / 2)
+      return {
+        inViewport: r.left >= 0 && r.right <= innerWidth && r.top >= 0,
+        clickable: !!hit && (hit === item || item.contains(hit) || el.contains(hit)),
+        rect: `${Math.round(r.left)},${Math.round(r.top)} ${Math.round(r.width)}x${Math.round(r.height)}`,
+        vw: innerWidth,
+      }
+    })
+    check(`窄屏「${name}」菜单未超出屏幕`, m.inViewport, `${m.rect} 视口宽${m.vw}`)
+    check(`窄屏「${name}」菜单可点击（未被裁剪）`, m.clickable, m.rect)
+    await page.keyboard.press('Escape')
+    await new Promise((r) => setTimeout(r, 200))
+  }
 
   /* -------------------------------- PWA：只有 HTTPS 站点才注册 Service Worker */
   if (URL_BASE.startsWith('https://')) {

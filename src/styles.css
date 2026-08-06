@@ -807,7 +807,9 @@ body[data-theme='dark'] .warn {
   box-shadow: var(--shadow);
   padding: 6px;
   z-index: 50;
-  max-height: 320px;
+  /* 矮屏（横屏手机）下别顶出视口顶部 */
+  max-height: min(320px, calc(100vh - 130px));
+  max-width: calc(100vw - 16px);
   overflow-y: auto;
 }
 .pop-menu.right {
@@ -1033,7 +1035,8 @@ body[data-theme='dark'] .warn {
     padding: 8px 8px;
     gap: 2px;
     flex-wrap: nowrap;
-    overflow: hidden;
+    /* 这里不能用 overflow: hidden —— 弹出菜单是向上展开的绝对定位元素，
+       会被一并裁掉。窄屏的横向溢出靠下面的尺寸压缩和隐藏翻章按钮解决。 */
   }
   .player-center {
     flex: 1;
