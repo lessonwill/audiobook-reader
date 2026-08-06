@@ -19,6 +19,8 @@ const browser = await puppeteer.launch({
     '--no-sandbox',
     process.env.PROXY ? `--proxy-server=${process.env.PROXY}` : '--no-proxy-server',
     '--disable-dev-shm-usage',
+    // 本机 DNS 尚未刷新时，用 HOST_MAP="域名 IP" 直接指到真实地址
+    ...(process.env.HOST_MAP ? [`--host-resolver-rules=MAP ${process.env.HOST_MAP}`] : []),
   ],
 })
 
@@ -194,7 +196,10 @@ try {
     check('断网后书架里的书还在', offlineBooks === 2, String(offlineBooks))
   }
 
-  const errors = logs.filter((l) => l.startsWith('pageerror') || l.startsWith('error:'))
+  // 离线测试是主动断网的，由此产生的加载失败属于预期，不算报错
+  const errors = logs
+    .filter((l) => l.startsWith('pageerror') || l.startsWith('error:'))
+    .filter((l) => !l.includes('ERR_INTERNET_DISCONNECTED'))
   check('控制台无报错', errors.length === 0, errors.join(' | '))
 } catch (e) {
   check(`执行中断：${e.message}`, false)

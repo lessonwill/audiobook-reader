@@ -120,6 +120,16 @@ npm run test:cloud    # 无头 Chrome + 真实 Worker：云端音色端到端（
 验证的——真实音色听感仍需在装有中文语音包的设备上试听。云端音色那条路是真实音频，
 端到端验证过。
 
+## 线上地址
+
+**https://read.lessonwill.xyz** —— 主力地址，`wrangler.jsonc` 里配了自定义域。
+
+`*.workers.dev` 那个地址仍可用，但**在中国大陆部分网络被封**：实测 DNS 被投毒（解析到
+Facebook 的地址段）且带 `workers.dev` 的 SNI 会被 RST。封锁是按域名字符串命中的，不是封
+Cloudflare 的 IP——同一个 CF IP 换成别的 SNI 握手正常，所以换自定义域就能绕开。
+
+> 两个地址是**不同的 origin**，浏览器 IndexedDB 按 origin 隔离，书和进度不互通。固定用一个。
+
 ## 部署到 Cloudflare Pages
 
 构建产物是纯静态的，`dist/` 直接丢上去即可。仓库里已经准备好：

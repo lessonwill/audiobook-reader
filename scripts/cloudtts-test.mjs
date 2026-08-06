@@ -19,6 +19,8 @@ const browser = await puppeteer.launch({
     '--no-sandbox',
     process.env.PROXY ? `--proxy-server=${process.env.PROXY}` : '--no-proxy-server',
     '--disable-dev-shm-usage',
+    // 本机 DNS 尚未刷新时，用 HOST_MAP="域名 IP" 直接指到真实地址
+    ...(process.env.HOST_MAP ? [`--host-resolver-rules=MAP ${process.env.HOST_MAP}`] : []),
     // 无头环境没有声卡，用假设备让 <audio> 能真正播放
     '--autoplay-policy=no-user-gesture-required',
     '--use-fake-device-for-media-stream',

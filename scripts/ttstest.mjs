@@ -18,6 +18,8 @@ const browser = await puppeteer.launch({
     '--no-sandbox',
     process.env.PROXY ? `--proxy-server=${process.env.PROXY}` : '--no-proxy-server',
     '--disable-dev-shm-usage',
+    // 本机 DNS 尚未刷新时，用 HOST_MAP="域名 IP" 直接指到真实地址
+    ...(process.env.HOST_MAP ? [`--host-resolver-rules=MAP ${process.env.HOST_MAP}`] : []),
   ],
 })
 const page = await browser.newPage()
