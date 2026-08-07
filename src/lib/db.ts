@@ -178,7 +178,8 @@ export async function putProgress(p: Progress): Promise<void> {
   })
 }
 
-export async function listBookmarks(bookId: string): Promise<Bookmark[]> {
+/** 含墓碑的全部书签，只给同步用 */
+export async function listAllBookmarks(bookId: string): Promise<Bookmark[]> {
   const all = await tx(STORE_BOOKMARKS, 'readonly', (t) =>
     wrap(
       t.objectStore(STORE_BOOKMARKS).index('bookId').getAll(IDBKeyRange.only(bookId)),
@@ -187,15 +188,23 @@ export async function listBookmarks(bookId: string): Promise<Bookmark[]> {
   return (all as Bookmark[]).sort((a, b) => b.createdAt - a.createdAt)
 }
 
+/** 界面用：过滤掉已删除的 */
+export async function listBookmarks(bookId: string): Promise<Bookmark[]> {
+  return (await listAllBookmarks(bookId)).filter((m) => !m.deletedAt)
+}
+
 export async function addBookmark(b: Bookmark): Promise<void> {
   await tx(STORE_BOOKMARKS, 'readwrite', (t) => {
     t.objectStore(STORE_BOOKMARKS).put(b)
   })
 }
 
+/** 软删除：留下墓碑，否则别的设备会把它同步回来 */
 export async function deleteBookmark(id: string): Promise<void> {
-  await tx(STORE_BOOKMARKS, 'readwrite', (t) => {
-    t.objectStore(STORE_BOOKMARKS).delete(id)
+  await tx(STORE_BOOKMARKS, 'readwrite', async (t) => {
+    const s = t.objectStore(STORE_BOOKMARKS)
+    const rec = await wrap(s.get(id) as IDBRequest<Bookmark | undefined>)
+    if (rec) s.put({ ...rec, deletedAt: Date.now() })
   })
 }
 
@@ -206,9 +215,19 @@ export async function loadSettings(): Promise<Settings> {
   return { ...DEFAULT_SETTINGS, ...(raw ?? {}) }
 }
 
-export async function saveSettings(s: Settings): Promise<void> {
+export async function saveSettings(s: Settings, stampTime = true): Promise<void> {
+  const value = stampTime ? { ...s, updatedAt: Date.now() } : s
   await tx(STORE_KV, 'readwrite', (t) => {
-    t.objectStore(STORE_KV).put(s, 'settings')
+    t.objectStore(STORE_KV).put(value, 'settings')
+  })
+}
+
+/** 给同步用：更新书目上的字段（如补写 hash） */
+export async function patchBook(id: string, patch: Partial<BookRecord>): Promise<void> {
+  await tx(STORE_BOOKS, 'readwrite', async (t) => {
+    const s = t.objectStore(STORE_BOOKS)
+    const rec = await wrap(s.get(id) as IDBRequest<BookRecord | undefined>)
+    if (rec) s.put({ ...rec, ...patch })
   })
 }
 

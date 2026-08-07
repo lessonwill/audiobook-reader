@@ -4,7 +4,20 @@
  * 静态资源由 assets 绑定直接命中，不会进到这里；只有 /api/* 会走 Worker。
  * 出站访问微软由 Cloudflare 边缘发起，不受访问者所在网络的影响。
  */
+import type { AuthStatus, SyncPayload } from '../src/lib/cloudTypes'
 import { splitLangRuns } from '../src/lib/segment'
+import {
+  clearCookie,
+  credentialDigest,
+  randomHex,
+  readCookie,
+  sessionCookie,
+  sessionExpiry,
+  signSession,
+  SESSION_COOKIE,
+  verifySession,
+} from './auth'
+import { KEY, readJson, sync, writeJson, type StoredUser } from './store'
 import {
   buildWssUrl,
   generateSecMsGec,
@@ -18,6 +31,8 @@ import {
 
 interface Env {
   ASSETS: { fetch: (req: Request) => Promise<Response> }
+  BUCKET: R2Bucket
+  AUTH_SECRET: string
 }
 
 /** 合成后的音频按内容缓存，同一句重听、多人读同一本书都不必再合成 */
@@ -170,6 +185,102 @@ async function handleVoices(ctx: ExecutionContext): Promise<Response> {
   return res
 }
 
+/* ------------------------------------------------------------ 账号与同步 */
+
+function json(data: unknown, status = 200, extra: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { 'Content-Type': 'application/json; charset=utf-8', ...extra },
+  })
+}
+
+/** 登录失败时拖一下，给暴力破解加成本（等待不计入 CPU 时间） */
+const slowDown = () => new Promise((r) => setTimeout(r, 600))
+
+const VALID_USERNAME = /^[A-Za-z0-9_.@-]{2,64}$/
+/** 客户端 PBKDF2 的输出，64 位十六进制 */
+const VALID_DK = /^[0-9a-f]{64}$/
+
+async function currentUser(req: Request, env: Env): Promise<string | null> {
+  const payload = await verifySession(readCookie(req, SESSION_COOKIE), env.AUTH_SECRET)
+  return payload?.user ?? null
+}
+
+async function handleAuth(req: Request, env: Env, path: string): Promise<Response> {
+  if (path === '/api/auth/status') {
+    const stored = await readJson<StoredUser>(env.BUCKET, KEY.user)
+    const status: AuthStatus = {
+      registered: !!stored,
+      user: await currentUser(req, env),
+    }
+    return json(status)
+  }
+
+  if (path === '/api/auth/logout') {
+    return json({ ok: true }, 200, { 'Set-Cookie': clearCookie() })
+  }
+
+  if (path !== '/api/auth/register' && path !== '/api/auth/login') {
+    return json({ error: '接口不存在' }, 404)
+  }
+  if (req.method !== 'POST') return json({ error: '只支持 POST' }, 405)
+
+  let body: { username?: string; dk?: string }
+  try {
+    body = (await req.json()) as typeof body
+  } catch {
+    return json({ error: '请求体不是合法 JSON' }, 400)
+  }
+  const username = (body.username ?? '').trim()
+  const dk = (body.dk ?? '').trim()
+  if (!VALID_USERNAME.test(username)) return json({ error: '用户名格式不合法' }, 400)
+  if (!VALID_DK.test(dk)) return json({ error: '凭据格式不合法' }, 400)
+
+  const stored = await readJson<StoredUser>(env.BUCKET, KEY.user)
+
+  if (path === '/api/auth/register') {
+    // 只有第一个人能注册，之后关闭——避免被别人抢注
+    if (stored) return json({ error: '账号已存在，请直接登录' }, 409)
+    const salt = randomHex(16)
+    const user: StoredUser = {
+      username,
+      salt,
+      digest: await credentialDigest(dk, salt),
+      createdAt: Date.now(),
+    }
+    await writeJson(env.BUCKET, KEY.user, user)
+    const token = await signSession({ user: username, exp: sessionExpiry() }, env.AUTH_SECRET)
+    return json({ user: username }, 200, { 'Set-Cookie': sessionCookie(token) })
+  }
+
+  // 登录
+  if (!stored) {
+    await slowDown()
+    return json({ error: '还没有账号，请先注册' }, 404)
+  }
+  const digest = await credentialDigest(dk, stored.salt)
+  if (stored.username !== username || digest !== stored.digest) {
+    await slowDown()
+    return json({ error: '用户名或密码不对' }, 401)
+  }
+  const token = await signSession({ user: username, exp: sessionExpiry() }, env.AUTH_SECRET)
+  return json({ user: username }, 200, { 'Set-Cookie': sessionCookie(token) })
+}
+
+async function handleSync(req: Request, env: Env): Promise<Response> {
+  const user = await currentUser(req, env)
+  if (!user) return json({ error: '未登录' }, 401)
+  if (req.method !== 'POST') return json({ error: '只支持 POST' }, 405)
+
+  let payload: SyncPayload
+  try {
+    payload = (await req.json()) as SyncPayload
+  } catch {
+    return json({ error: '请求体不是合法 JSON' }, 400)
+  }
+  return json(await sync(env.BUCKET, payload))
+}
+
 /* ------------------------------------------------------------------- 入口 */
 
 export default {
@@ -184,6 +295,9 @@ export default {
       return handleTts(req, ctx)
     }
     if (url.pathname === '/api/voices') return handleVoices(ctx)
+    // 账号与同步是同源专用，不带 CORS 头（带 * 时浏览器不会发 Cookie）
+    if (url.pathname.startsWith('/api/auth/')) return handleAuth(req, env, url.pathname)
+    if (url.pathname === '/api/sync') return handleSync(req, env)
     if (url.pathname.startsWith('/api/')) return bad('接口不存在', 404)
 
     // 其余交给静态资源（正常情况下 assets 已经先命中，这里是兜底）

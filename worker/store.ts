@@ -1,0 +1,96 @@
+/** R2 存储访问层。单用户，所以不需要在 key 里带用户前缀。 */
+import { mergeBookState, mergeSettings, stateChanged } from '../src/lib/cloudMerge'
+import type {
+  CloudBookState,
+  CloudSettings,
+  SyncPayload,
+  SyncResult,
+} from '../src/lib/cloudTypes'
+
+export const KEY = {
+  user: 'auth/user.json',
+  settings: 'settings.json',
+  state: (hash: string) => `state/${hash}.json`,
+  book: (hash: string) => `books/${hash}`,
+}
+
+export const STATE_PREFIX = 'state/'
+
+export interface StoredUser {
+  username: string
+  salt: string
+  digest: string
+  createdAt: number
+}
+
+export async function readJson<T>(bucket: R2Bucket, key: string): Promise<T | null> {
+  const obj = await bucket.get(key)
+  if (!obj) return null
+  try {
+    return (await obj.json()) as T
+  } catch {
+    return null
+  }
+}
+
+export async function writeJson(
+  bucket: R2Bucket,
+  key: string,
+  value: unknown,
+): Promise<void> {
+  await bucket.put(key, JSON.stringify(value), {
+    httpMetadata: { contentType: 'application/json; charset=utf-8' },
+  })
+}
+
+/** 只允许十六进制哈希做 key，挡住路径穿越 */
+export function validHash(h: string): boolean {
+  return /^[0-9a-f]{64}$/.test(h)
+}
+
+async function listStateKeys(bucket: R2Bucket): Promise<string[]> {
+  const keys: string[] = []
+  let cursor: string | undefined
+  do {
+    const page = await bucket.list({ prefix: STATE_PREFIX, cursor })
+    for (const o of page.objects) keys.push(o.key)
+    cursor = page.truncated ? page.cursor : undefined
+  } while (cursor)
+  return keys
+}
+
+/**
+ * 一次往返完成同步：把客户端推上来的状态与云端合并写回，
+ * 再把合并后的全量状态返回，两边随之收敛。
+ */
+export async function sync(bucket: R2Bucket, payload: SyncPayload): Promise<SyncResult> {
+  /* 设置 */
+  let settings = await readJson<CloudSettings>(bucket, KEY.settings)
+  if (payload.settings) {
+    const merged = mergeSettings(settings, payload.settings)
+    if (merged && JSON.stringify(merged) !== JSON.stringify(settings)) {
+      await writeJson(bucket, KEY.settings, merged)
+    }
+    settings = merged
+  }
+
+  /* 逐本合并客户端推上来的书 */
+  const touched = new Set<string>()
+  for (const incoming of payload.books ?? []) {
+    if (!validHash(incoming.hash)) continue
+    const key = KEY.state(incoming.hash)
+    const existing = await readJson<CloudBookState>(bucket, key)
+    const merged = mergeBookState(existing, incoming)
+    if (merged && stateChanged(existing, merged)) await writeJson(bucket, key, merged)
+    touched.add(incoming.hash)
+  }
+
+  /* 返回全量，客户端据此补齐本地缺的部分 */
+  const books: CloudBookState[] = []
+  for (const key of await listStateKeys(bucket)) {
+    const s = await readJson<CloudBookState>(bucket, key)
+    if (s) books.push(s)
+  }
+
+  return { settings, books, serverTime: Date.now() }
+}

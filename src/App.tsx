@@ -2,7 +2,9 @@ import { useCallback, useEffect, useState } from 'react'
 import Library from './components/Library'
 import Reader from './components/Reader'
 import SettingsPanel from './components/SettingsPanel'
+import { authStatus } from './lib/cloud'
 import { deleteBook, getAllProgress, listBooks, loadSettings, saveSettings } from './lib/db'
+import { installFlushHooks, onSynced, setSyncEnabled, syncNow } from './lib/sync'
 import { importFile } from './lib/import'
 import type { BookMeta, Progress, Settings } from './lib/types'
 import { DEFAULT_SETTINGS } from './lib/types'
@@ -28,8 +30,25 @@ export default function App() {
       setSettings(await loadSettings())
       await refresh()
       setReady(true)
+      // 已登录就开启后台同步；未登录时应用完全本地，行为不变
+      const status = await authStatus().catch(() => null)
+      if (status?.user) {
+        setSyncEnabled(true)
+        void syncNow().catch(() => {})
+      }
     })()
+    return installFlushHooks()
   }, [refresh])
+
+  /* 同步回来的进度和设置要立刻反映到界面 */
+  useEffect(
+    () =>
+      onSynced((s) => {
+        void refresh()
+        if (s.settingsUpdated) void loadSettings().then(setSettings)
+      }),
+    [refresh],
+  )
 
   /* 主题跟随设置，书架和阅读页共用 */
   useEffect(() => {
@@ -126,6 +145,10 @@ export default function App() {
           settings={settings}
           onChange={patchSettings}
           onClose={() => setShowSettings(false)}
+          onAuthChange={() => {
+            void refresh()
+            void loadSettings().then(setSettings)
+          }}
         />
       )}
     </>

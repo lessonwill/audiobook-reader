@@ -10,6 +10,8 @@
   },
   // 主力地址。workers.dev 在部分网络被 DNS 投毒 + SNI 阻断，自定义域可绕开
   "routes": [{ "pattern": "read.lessonwill.xyz", "custom_domain": true }],
+  // 云端书库与进度。桶需先在 Cloudflare 后台建好，名字要对得上
+  "r2_buckets": [{ "binding": "BUCKET", "bucket_name": "audiobook-reader" }],
   "observability": {
     "enabled": true
   }

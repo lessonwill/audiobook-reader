@@ -1,4 +1,5 @@
 import { putBook, listBooks } from './db'
+import { sha256Hex } from './hash'
 import { parseEpub } from './epub'
 import { parseTxt } from './txt'
 import type { BookMeta, BookRecord, Chapter, ParsedBook } from './types'
@@ -36,11 +37,10 @@ export async function importFile(file: File): Promise<ImportResult> {
     throw new Error(`无法识别的文件类型：${file.name}`)
   }
 
-  // 同名同大小视为重复导入，直接复用已有书目，避免书架里堆两本一样的
+  // 内容哈希才是判重的可靠依据：同一本书改了文件名也认得出来
+  const hash = await sha256Hex(file)
   const existing = await listBooks()
-  const dup = existing.find(
-    (b) => b.title === parsed.title && b.fileSize === file.size && b.format === (ext === 'epub' ? 'epub' : 'txt'),
-  )
+  const dup = existing.find((b) => b.hash === hash)
   if (dup) return { meta: dup, duplicate: true }
 
   const id = newId()
@@ -56,6 +56,7 @@ export async function importFile(file: File): Promise<ImportResult> {
 
   const rec: BookRecord = {
     id,
+    hash,
     title: parsed.title,
     author: parsed.author,
     language: parsed.language,

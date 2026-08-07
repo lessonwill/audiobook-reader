@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { fetchCloudVoices, RemoteSpeaker, type CloudVoice } from '../lib/remoteTts'
+import AccountSection from './AccountSection'
 import { Speaker, onVoicesReady, ttsSupported, voicesFor } from '../lib/tts'
 import type { Settings, Theme } from '../lib/types'
 
@@ -15,6 +16,8 @@ interface Props {
   settings: Settings
   onChange: (patch: Partial<Settings>) => void
   onClose: () => void
+  /** 登录状态变化后让 App 重新加载书架和设置 */
+  onAuthChange: () => void
 }
 
 function Row({
@@ -37,7 +40,7 @@ function Row({
   )
 }
 
-export default function SettingsPanel({ settings, onChange, onClose }: Props) {
+export default function SettingsPanel({ settings, onChange, onClose, onAuthChange }: Props) {
   const [, setTick] = useState(0)
   const browserSpeaker = useMemo(() => new Speaker(), [])
   const cloudSpeaker = useMemo(() => new RemoteSpeaker(), [])
@@ -100,6 +103,9 @@ export default function SettingsPanel({ settings, onChange, onClose }: Props) {
         </header>
 
         <div className="settings-body">
+          <h3 className="set-group">云端同步</h3>
+          <AccountSection onAuthChange={onAuthChange} />
+
           <h3 className="set-group">朗读引擎</h3>
 
           <Row label="音色来源">

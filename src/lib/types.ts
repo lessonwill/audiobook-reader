@@ -2,6 +2,8 @@ export type BookFormat = 'epub' | 'txt'
 
 export interface BookMeta {
   id: string
+  /** 文件内容的 SHA-256，云端同步用的稳定 id；老数据可能缺，会懒补 */
+  hash?: string
   title: string
   author: string
   language: string
@@ -55,6 +57,8 @@ export interface Progress {
   bookId: string
   chapterIndex: number
   sentenceIndex: number
+  /** 当前句开头若干字，分句规则变化后靠它重新定位 */
+  anchor?: string
   /** 0~1，全书进度 */
   percent: number
   updatedAt: number
@@ -68,6 +72,8 @@ export interface Bookmark {
   sentenceIndex: number
   text: string
   createdAt: number
+  /** 软删除。硬删的话别的设备会把它同步回来 */
+  deletedAt?: number
 }
 
 export type Theme = 'light' | 'sepia' | 'dark'
@@ -96,6 +102,8 @@ export interface Settings {
   autoNextChapter: boolean
   /** 句间停顿（毫秒） */
   sentenceGap: number
+  /** 最后修改时间，云端合并按它取新 */
+  updatedAt: number
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -113,6 +121,7 @@ export const DEFAULT_SETTINGS: Settings = {
   theme: 'light',
   autoNextChapter: true,
   sentenceGap: 0,
+  updatedAt: 0,
 }
 
 /** 解析结果：导入流程的中间产物 */

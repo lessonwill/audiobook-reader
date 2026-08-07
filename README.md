@@ -61,12 +61,61 @@ GET /api/voices                                        → 可用音色列表
 
 离线场景（Service Worker 已缓存应用壳但没网）自动退化——切回系统音色即可继续朗读。
 
+## 账号与云端同步
+
+**不登录时一切照旧**：完全本地、离线可用、书不出本机。登录只是额外开一层后台对账，
+本地 IndexedDB 始终是阅读时的数据源。
+
+登录后同步的是**阅读进度、书签、朗读设置**。书籍原文件的云端存储见下一节的待办。
+
+- **单用户**：第一次设置的用户名密码即为唯一账号，之后注册关闭，不会被人抢注。
+- **密码不出浏览器**：客户端跑 60 万次 PBKDF2（OWASP 建议值）派生出密钥再发送，
+  服务端只对它再做一次 SHA-256 存起来。免费版 Worker 每请求只有 10ms CPU，
+  跑不动这个迭代次数，所以 KDF 必须放客户端；安全性不打折——数据库泄露时攻击者
+  拿到的是 `SHA256(dk)`，要还原密码仍得跑满那 60 万次。
+- **会话**：HMAC 签名的 HttpOnly Cookie，有效期 90 天，服务端不存任何会话状态。
+- **存储**：全部放 R2，不用 D1。按书分文件（`state/<hash>.json`），
+  两台设备同时改不同的书永远不会互相覆盖。
+
+书以**文件内容的 SHA-256** 作为跨设备 id：同一本书在任何设备上算出来都一样，
+换个文件名也认得出，重复导入自动识别。
+
+### 合并规则
+
+| 数据 | 规则 |
+| --- | --- |
+| 进度 | 后写胜出（比 `updatedAt`） |
+| 书签 | 按 id 取并集；删除留**墓碑**，否则会被别的设备同步回来 |
+| 设置 | 后写胜出 |
+
+### 两个容易踩的坑
+
+**进度不能在打开书时就写。** 阅读器一挂载就写 `{第0章第0句, 当前时间}` 的话，
+这条"用户根本没读"的假进度会以最新时间戳盖掉另一台设备上的真实进度。
+所以只有位置**真的被用户或播放改动过**才落盘。
+
+**句序号会漂移。** 进度存的是"第 N 章第 M 句"，而 M 依赖 `segment.ts` 的分句结果——
+改分句规则或换设备重新解析都可能让它对不上。所以进度里额外存了当前句的前 20 个字符，
+加载时比对不上就在附近 ±30 句内搜锚点。
+
+### 同步时机
+
+改动后攒 15 秒再发，另加切后台（`visibilitychange`）和关页面（`pagehide`）时立刻冲一次。
+不是每翻一句就打一次网络。
+
+### 部署所需
+
+`wrangler.jsonc` 里绑了 R2 桶 `audiobook-reader`（需先在 Cloudflare 后台建好），
+另需一个加密变量 `AUTH_SECRET` 用于给会话 Cookie 签名。本地开发把它写进 `.dev.vars`。
+
 ## 架构
 
 ```
 worker/
-  index.ts     Cloudflare Worker：/api/tts 与 /api/voices，静态资源交给 assets 绑定
+  index.ts     Cloudflare Worker：/api/tts、/api/voices、/api/auth/*、/api/sync
   edge-tts.ts  Edge 朗读的协议实现（令牌、SSML、帧解析），运行时无关
+  auth.ts      单用户认证：凭据摘要、HMAC 会话 Cookie
+  store.ts     R2 存储层与同步合并
 src/
   lib/
     epub.ts      解 zip → container.xml → OPF → spine/nav/NCX → 逐章抽块
@@ -74,6 +123,10 @@ src/
     segment.ts   分句 & 中英语种切分（朗读粒度的基础）
     tts.ts       Speaker：系统音色，按句朗读、语种切段、异常兜底
     remoteTts.ts RemoteSpeaker：云端音色，单 audio 元素 + 预取 + playbackRate 变速
+    cloud.ts     云端接口客户端（含客户端 PBKDF2）
+    cloudTypes.ts / cloudMerge.ts  同步的数据形状与合并规则（前后端共用，可单测）
+    sync.ts      同步引擎：采集本地 → 推拉 → 回写，含节流与冲刷时机
+    hash.ts      文件内容 SHA-256，跨设备书籍 id
     db.ts        IndexedDB：books / chapters / progress / bookmarks / kv
     import.ts    导入编排 + 全书进度计算
     wake.ts      Wake Lock + 静音音轨，防止息屏/切后台打断朗读
@@ -109,7 +162,13 @@ npm run test:edgetts  # Node：edge-tts 协议实现，令牌与官方 Python �
 npm run test:ui       # 无头 Chrome：导入 → 阅读 → 跳转 → 进度持久化 → 响应式 → PWA/离线
 npm run test:tts      # 无头 Chrome + 打桩语音引擎：自动推进、暂停/继续、音色切换、连读、定时
 npm run test:cloud    # 无头 Chrome + 真实 Worker：云端音色端到端（需 npm run dev:worker）
+
+npm run test:cloudstack  # 需要 npm run dev:worker：账号/同步接口 + 双设备端到端 + 云端音色
+npm run test:sync        # 账号与同步接口（合并、墓碑、越权、路径穿越）
+npm run test:devices     # 两个浏览器实例模拟两台设备，验证进度与书签真的收敛
 ```
+
+`test:sync` 会注册账号并写入数据，脚本内置了防呆——只允许打本地地址。
 
 `test:ui` / `test:tts` 需要先起服务（`npm run build && npm run preview`，或设 `APP_URL`
 指向已部署的地址；线上跑会额外验证 Service Worker 与离线）。`test:cloud` 需要

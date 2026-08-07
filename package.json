@@ -14,7 +14,10 @@
     "test": "npm run test:parse && npm run test:edgetts && npm run test:ui && npm run test:tts",
     "test:edgetts": "tsx scripts/edgetts-test.ts",
     "test:cloud": "node scripts/cloudtts-test.mjs",
-    "dev:worker": "wrangler dev --port 8790"
+    "dev:worker": "wrangler dev --port 8796",
+    "test:sync": "node scripts/sync-test.mjs",
+    "test:devices": "node scripts/device-sync-test.mjs",
+    "test:cloudstack": "npm run test:sync && npm run test:devices && npm run test:cloud"
   },
   "dependencies": {
     "jszip": "^3.10.1",

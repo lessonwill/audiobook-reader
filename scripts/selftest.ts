@@ -127,5 +127,43 @@ console.log('\n[TXT]')
   }
 }
 
+/* ------------------------------------------------ 进度重定位 */
+console.log('\n[分句规则变化后的进度重定位]')
+{
+  const { relocate } = await import('../src/lib/cloudMerge')
+  const sentences = ['第一句。', '第二句。', '第三句。', '第四句。', '第五句。']
+
+  check('位置没变时原样返回', relocate(sentences, 2, '第三句') === 2)
+  // 分句规则变化导致整体前移/后移
+  check('句子前移后能找回', relocate(sentences, 4, '第三句') === 2)
+  check('句子后移后能找回', relocate(sentences, 0, '第四句') === 3)
+  check('锚点找不到时不越界', relocate(sentences, 99, '不存在的句子') === 4)
+  check('空章节不炸', relocate([], 5, '任意') === 0)
+  check('无锚点时退化为原序号', relocate(sentences, 3, '') === 3)
+}
+
+/* ------------------------------------------------ 合并规则 */
+console.log('\n[同步合并]')
+{
+  const { mergeBookmarks, mergeSettings } = await import('../src/lib/cloudMerge')
+
+  const s = mergeSettings({ data: { a: 1 }, updatedAt: 100 }, { data: { a: 2 }, updatedAt: 200 })
+  check('设置取较新的', s?.data.a === 2)
+  const s2 = mergeSettings({ data: { a: 1 }, updatedAt: 300 }, { data: { a: 2 }, updatedAt: 200 })
+  check('较旧的设置不覆盖', s2?.data.a === 1)
+
+  const mk = (id: string, createdAt: number, deletedAt?: number) => ({
+    id, chapterIndex: 0, chapterTitle: '', sentenceIndex: 0, text: id, createdAt, deletedAt,
+  })
+  const merged = mergeBookmarks([mk('a', 1), mk('b', 2)], [mk('b', 2), mk('c', 3)])
+  check('书签取并集且不重复', merged.length === 3, merged.map((m) => m.id).join(','))
+
+  const withTomb = mergeBookmarks([mk('a', 1, 5)], [mk('a', 1)])
+  check('墓碑不会被未删版本盖掉', !!withTomb[0].deletedAt)
+
+  const revived = mergeBookmarks([mk('a', 1, 5)], [mk('a', 9)])
+  check('删除后重新添加（更晚）能复活', !revived[0].deletedAt, JSON.stringify(revived[0]))
+}
+
 console.log(failures === 0 ? '\n全部通过 ✅' : `\n${failures} 项失败 ❌`)
 process.exit(failures === 0 ? 0 : 1)

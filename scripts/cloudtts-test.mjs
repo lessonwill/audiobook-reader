@@ -2,7 +2,7 @@
 import puppeteer from 'puppeteer-core'
 import { fileURLToPath } from 'node:url'
 
-const URL_BASE = process.env.APP_URL ?? 'http://127.0.0.1:8788/'
+const URL_BASE = process.env.APP_URL ?? 'http://127.0.0.1:8796/'
 const EPUB = fileURLToPath(new URL('../fixtures/测试书.epub', import.meta.url))
 
 let failures = 0

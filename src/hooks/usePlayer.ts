@@ -2,7 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { getBook, getChapter, getProgress, putProgress, touchBook } from '../lib/db'
 import { EpubImageLoader } from '../lib/epub'
 import { computePercent } from '../lib/import'
+import { relocate } from '../lib/cloudMerge'
 import { RemoteSpeaker } from '../lib/remoteTts'
+import { markDirty } from '../lib/sync'
 import { Speaker, ttsSupported, type SpeechEngine } from '../lib/tts'
 import type { BookMeta, Chapter, Settings } from '../lib/types'
 import { WakeKeeper } from '../lib/wake'
@@ -74,6 +76,14 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
   const settingsRef = useRef(settings)
   const sleepModeRef = useRef<SleepMode>('off')
   const gapTimer = useRef<number | null>(null)
+  /** 待重定位的锚点，只在打开书时用一次 */
+  const anchorRef = useRef('')
+  /**
+   * 位置是否被用户或播放真正改动过。
+   * 打开书时不能写进度——否则"刚打开还没读"会以最新时间戳
+   * 盖掉另一台设备上的真实进度。
+   */
+  const moved = useRef(false)
   const startRef = useRef<(index: number) => void>(() => {})
   const loadRef = useRef<(i: number, s?: number, autoplay?: boolean) => Promise<void>>(
     async () => {},
@@ -112,7 +122,12 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
       chapterIndexRef.current = clamped
       setChapter(c)
       setChapterIndex(clamped)
-      const si = Math.max(0, Math.min(startSentence, Math.max(flat.length - 1, 0)))
+      let si = Math.max(0, Math.min(startSentence, Math.max(flat.length - 1, 0)))
+      // 分句规则变化或换设备重新解析后，句序号可能漂移，用锚点找回
+      if (anchorRef.current) {
+        si = relocate(flat, si, anchorRef.current)
+        anchorRef.current = ''
+      }
       sentenceIndexRef.current = si
       setSentenceIndex(si)
       if (autoplay) startRef.current(si)
@@ -146,6 +161,7 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
 
   const startSentence = useCallback(
     (index: number) => {
+      moved.current = true
       clearGap()
       const list = sentencesRef.current
       if (index >= list.length) {
@@ -218,6 +234,7 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
   /** 停在某一句但不朗读（暂停/未播放时的跳转） */
   const seek = useCallback(
     (index: number) => {
+      moved.current = true
       const list = sentencesRef.current
       const i = Math.max(0, Math.min(index, Math.max(list.length - 1, 0)))
       clearGap()
@@ -238,6 +255,7 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
   )
 
   const nextSentence = useCallback(() => {
+    moved.current = true
     const i = sentenceIndexRef.current + 1
     if (i >= sentencesRef.current.length) {
       if (chapterIndexRef.current + 1 < book.chapterCount) {
@@ -249,6 +267,7 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
   }, [book.chapterCount, jumpTo])
 
   const prevSentence = useCallback(() => {
+    moved.current = true
     const i = sentenceIndexRef.current - 1
     if (i < 0) {
       if (chapterIndexRef.current > 0) {
@@ -265,6 +284,7 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
 
   const goToChapter = useCallback(
     (index: number, si = 0) => {
+      moved.current = true
       const wasPlaying = statusRef.current === 'playing'
       clearGap()
       speakerRef.current.stop()
@@ -336,6 +356,7 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
       ])
       if (!alive) return
       if (rec?.file) setImages(new EpubImageLoader(rec.file))
+      anchorRef.current = prog?.anchor ?? ''
       await loadChapter(prog?.chapterIndex ?? 0, prog?.sentenceIndex ?? 0, false)
       void touchBook(book.id)
     })()
@@ -363,14 +384,17 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
 
   /* 进度落盘：节流写，避免每句一次 IndexedDB 事务 */
   useEffect(() => {
+    if (!moved.current) return
     const timer = window.setTimeout(() => {
       void putProgress({
         bookId: book.id,
         chapterIndex,
         sentenceIndex,
+        // 存下当前句开头，供分句规则变化后重新定位
+        anchor: (sentencesRef.current[sentenceIndex] ?? '').slice(0, 20),
         percent: computePercent(book.chapterSentenceCounts, chapterIndex, sentenceIndex),
         updatedAt: Date.now(),
-      })
+      }).then(markDirty)
     }, 700)
     return () => window.clearTimeout(timer)
   }, [book.id, book.chapterSentenceCounts, chapterIndex, sentenceIndex])

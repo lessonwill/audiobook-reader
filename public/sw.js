@@ -23,6 +23,9 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(req.url)
   if (url.origin !== self.location.origin) return
 
+  // 账号和同步必须每次回源。音频（/api/tts）内容不变，仍走缓存
+  if (url.pathname.startsWith('/api/auth') || url.pathname === '/api/sync') return
+
   // 页面导航：优先网络，断网时回落到缓存的壳
   if (req.mode === 'navigate') {
     event.respondWith(
