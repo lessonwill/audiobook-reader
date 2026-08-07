@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { estimateUsage } from '../lib/db'
 import { ACCEPTED } from '../lib/import'
+import type { CloudBookState } from '../lib/cloudTypes'
 import type { BookMeta, Progress } from '../lib/types'
 import { BookCover } from './Cover'
 
@@ -8,9 +9,12 @@ interface Props {
   books: BookMeta[]
   progress: Record<string, Progress>
   busy: string | null
+  /** 云端有、本机还没下载的书 */
+  cloudOnly: CloudBookState[]
   onImport: (files: File[]) => void
   onOpen: (book: BookMeta) => void
   onDelete: (book: BookMeta) => void
+  onDownload: (state: CloudBookState) => void
   onOpenSettings: () => void
 }
 
@@ -34,9 +38,11 @@ export default function Library({
   books,
   progress,
   busy,
+  cloudOnly,
   onImport,
   onOpen,
   onDelete,
+  onDownload,
   onOpenSettings,
 }: Props) {
   const inputRef = useRef<HTMLInputElement>(null)
@@ -132,7 +138,7 @@ export default function Library({
         </section>
       )}
 
-      {books.length === 0 ? (
+      {books.length === 0 && cloudOnly.length === 0 ? (
         <div className="empty" onClick={() => inputRef.current?.click()}>
           <div className="empty-icon">＋</div>
           <h3>把 EPUB 或 TXT 拖进来</h3>
@@ -172,6 +178,37 @@ export default function Library({
                 </article>
               )
             })}
+          </div>
+        </section>
+      )}
+
+      {cloudOnly.length > 0 && (
+        <section className="shelf">
+          <h2 className="shelf-title">云端 · {cloudOnly.length} 本（本机未下载）</h2>
+          <div className="grid">
+            {cloudOnly.map((c) => (
+              <article className="card" key={c.hash}>
+                <div
+                  className="card-cover cloud-cover"
+                  onClick={() => onDownload(c)}
+                  title="点击下载到本机"
+                >
+                  <span className="cloud-title">{c.meta.title.slice(0, 14)}</span>
+                  <span className="cloud-hint">☁ 点击下载</span>
+                  {c.progress && c.progress.percent > 0 && (
+                    <span className="badge">{(c.progress.percent * 100).toFixed(0)}%</span>
+                  )}
+                </div>
+                <div className="card-body" onClick={() => onDownload(c)}>
+                  <h3 title={c.meta.title}>{c.meta.title}</h3>
+                  <p className="muted">{c.meta.author}</p>
+                  <p className="muted tiny">
+                    {c.meta.format.toUpperCase()} · {c.meta.chapterCount} 章 ·{' '}
+                    {fmtSize(c.meta.fileSize)}
+                  </p>
+                </div>
+              </article>
+            ))}
           </div>
         </section>
       )}

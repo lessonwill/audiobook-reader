@@ -75,6 +75,27 @@ export async function logout(): Promise<void> {
   await request('/api/auth/logout', { method: 'POST' })
 }
 
+/** 上传书籍原文件。服务端交给 R2 校验 SHA-256，内容重复会秒传 */
+export async function uploadBook(hash: string, file: Blob): Promise<{ deduped: boolean }> {
+  const res = await fetch(`/api/books/${hash}`, {
+    method: 'PUT',
+    credentials: 'same-origin',
+    body: file,
+  })
+  const data = (await res.json().catch(() => null)) as { deduped?: boolean; error?: string } | null
+  if (!res.ok) throw new Error(data?.error ?? `上传失败：HTTP ${res.status}`)
+  return { deduped: !!data?.deduped }
+}
+
+export async function downloadBook(hash: string): Promise<Blob> {
+  const res = await fetch(`/api/books/${hash}`, { credentials: 'same-origin' })
+  if (!res.ok) {
+    const data = (await res.json().catch(() => null)) as { error?: string } | null
+    throw new Error(data?.error ?? `下载失败：HTTP ${res.status}`)
+  }
+  return res.blob()
+}
+
 export function pushPull(payload: SyncPayload): Promise<SyncResult> {
   return request<SyncResult>('/api/sync', {
     method: 'POST',

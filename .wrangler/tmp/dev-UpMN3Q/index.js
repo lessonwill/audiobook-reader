@@ -235,6 +235,19 @@ function validHash(h) {
   return /^[0-9a-f]{64}$/.test(h);
 }
 __name(validHash, "validHash");
+var MAX_BOOK_BYTES = 50 * 1024 * 1024;
+async function markUploaded(bucket, hash) {
+  const key = KEY.state(hash);
+  const state = await readJson(bucket, key);
+  if (!state) return;
+  if (state.meta.uploaded) return;
+  await writeJson(bucket, key, {
+    ...state,
+    meta: { ...state.meta, uploaded: true },
+    metaUpdatedAt: Date.now()
+  });
+}
+__name(markUploaded, "markUploaded");
 async function listStateKeys(bucket) {
   const keys = [];
   let cursor;
@@ -668,6 +681,44 @@ async function handleAuth(req, env, path) {
   return json({ user: username }, 200, { "Set-Cookie": sessionCookie(token) });
 }
 __name(handleAuth, "handleAuth");
+async function handleBook(req, env, hash) {
+  const user = await currentUser(req, env);
+  if (!user) return json({ error: "\u672A\u767B\u5F55" }, 401);
+  if (!validHash(hash)) return json({ error: "\u4E66\u7C4D id \u4E0D\u5408\u6CD5" }, 400);
+  const key = KEY.book(hash);
+  if (req.method === "GET") {
+    const obj = await env.BUCKET.get(key);
+    if (!obj) return json({ error: "\u4E91\u7AEF\u6CA1\u6709\u8FD9\u672C\u4E66\u7684\u6587\u4EF6" }, 404);
+    return new Response(obj.body, {
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "Content-Length": String(obj.size),
+        // 内容寻址，文件永不变
+        "Cache-Control": "private, max-age=31536000, immutable"
+      }
+    });
+  }
+  if (req.method === "PUT") {
+    const size = Number(req.headers.get("Content-Length") ?? 0);
+    if (size > MAX_BOOK_BYTES) {
+      return json({ error: `\u6587\u4EF6\u592A\u5927\uFF08\u4E0A\u9650 ${MAX_BOOK_BYTES / 1024 / 1024} MB\uFF09` }, 413);
+    }
+    if (await env.BUCKET.head(key)) {
+      await markUploaded(env.BUCKET, hash);
+      return json({ ok: true, deduped: true });
+    }
+    if (!req.body) return json({ error: "\u8BF7\u6C42\u4F53\u4E3A\u7A7A" }, 400);
+    await env.BUCKET.put(key, req.body, { sha256: hash });
+    await markUploaded(env.BUCKET, hash);
+    return json({ ok: true, deduped: false });
+  }
+  if (req.method === "DELETE") {
+    await env.BUCKET.delete(key);
+    return json({ ok: true });
+  }
+  return json({ error: "\u4E0D\u652F\u6301\u7684\u65B9\u6CD5" }, 405);
+}
+__name(handleBook, "handleBook");
 async function handleSync(req, env) {
   const user = await currentUser(req, env);
   if (!user) return json({ error: "\u672A\u767B\u5F55" }, 401);
@@ -692,12 +743,15 @@ var worker_default = {
       return handleTts(req, ctx);
     }
     if (url.pathname === "/api/voices") return handleVoices(ctx);
-    if (url.pathname.startsWith("/api/auth/") || url.pathname === "/api/sync") {
+    const bookMatch = url.pathname.match(/^\/api\/books\/([^/]+)$/);
+    if (url.pathname.startsWith("/api/auth/") || url.pathname === "/api/sync" || bookMatch) {
       const misconfigured = configError(env);
       if (misconfigured) return misconfigured;
-      return guarded(
-        () => url.pathname === "/api/sync" ? handleSync(req, env) : handleAuth(req, env, url.pathname)
-      );
+      return guarded(() => {
+        if (bookMatch) return handleBook(req, env, bookMatch[1]);
+        if (url.pathname === "/api/sync") return handleSync(req, env);
+        return handleAuth(req, env, url.pathname);
+      });
     }
     if (url.pathname.startsWith("/api/")) return bad("\u63A5\u53E3\u4E0D\u5B58\u5728", 404);
     return env.ASSETS.fetch(req);

@@ -9,9 +9,10 @@ import {
   putProgress,
   saveSettings,
 } from './db'
-import { pushPull } from './cloud'
+import { downloadBook, pushPull, uploadBook } from './cloud'
 import type { CloudBookState, SyncPayload } from './cloudTypes'
 import { sha256Hex } from './hash'
+import { importFile } from './import'
 import type { BookMeta } from './types'
 
 /**
@@ -22,9 +23,28 @@ import type { BookMeta } from './types'
 export interface SyncSummary {
   at: number
   pushed: number
-  /** 云端有、本地没有的书（第二步会做成可下载） */
+  /** 云端有、本地没有的书，书架上可点击下载 */
   cloudOnly: CloudBookState[]
   settingsUpdated: boolean
+  /** 本次上传了几本原文件 */
+  uploaded: number
+}
+
+/** 当前在做什么，用于界面提示 */
+export type Phase = { kind: 'idle' | 'syncing' | 'uploading' | 'downloading'; detail?: string }
+
+let phase: Phase = { kind: 'idle' }
+const phaseListeners = new Set<(p: Phase) => void>()
+
+export function onPhase(cb: (p: Phase) => void): () => void {
+  phaseListeners.add(cb)
+  cb(phase)
+  return () => phaseListeners.delete(cb)
+}
+
+function setPhase(p: Phase) {
+  phase = p
+  for (const cb of phaseListeners) cb(p)
 }
 
 let last: SyncSummary | null = null
@@ -163,9 +183,51 @@ async function applyRemote(
   return { cloudOnly, settingsUpdated }
 }
 
+/** 把本地有、云端还没有原文件的书传上去 */
+async function uploadPending(
+  books: CloudBookState[],
+  byHash: Map<string, string>,
+): Promise<number> {
+  const pending = books.filter((b) => !b.meta.uploaded && byHash.has(b.hash))
+  let done = 0
+  for (const b of pending) {
+    setPhase({ kind: 'uploading', detail: `${b.meta.title}（${done + 1}/${pending.length}）` })
+    try {
+      const rec = await getBook(byHash.get(b.hash)!)
+      if (!rec?.file) continue
+      await uploadBook(b.hash, rec.file)
+      done++
+    } catch {
+      // 单本失败不影响其它书，下次同步再试
+    }
+  }
+  return done
+}
+
+/**
+ * 下载云端的书并在本地解析入库。
+ * 服务端不存章节，只存原文件——解析逻辑只有一份，避免两边算出不同的句子。
+ */
+export async function importCloudBook(state: CloudBookState): Promise<string> {
+  setPhase({ kind: 'downloading', detail: state.meta.title })
+  try {
+    const blob = await downloadBook(state.hash)
+    const file = new File([blob], state.meta.fileName, {
+      type: state.meta.format === 'epub' ? 'application/epub+zip' : 'text/plain',
+    })
+    const { meta } = await importFile(file)
+    // 立刻同步一次，把云端的进度和书签认领过来
+    await syncNow()
+    return meta.id
+  } finally {
+    setPhase({ kind: 'idle' })
+  }
+}
+
 export async function syncNow(): Promise<SyncSummary> {
   if (running) return running
   running = (async () => {
+    setPhase({ kind: 'syncing' })
     const { payload, byHash } = await collectLocal()
     const result = await pushPull(payload)
     const { cloudOnly, settingsUpdated } = await applyRemote(
@@ -173,11 +235,14 @@ export async function syncNow(): Promise<SyncSummary> {
       byHash,
       result.settings,
     )
+    const uploaded = await uploadPending(result.books, byHash)
+    setPhase({ kind: 'idle' })
     const summary: SyncSummary = {
       at: Date.now(),
       pushed: payload.books?.length ?? 0,
       cloudOnly,
       settingsUpdated,
+      uploaded,
     }
     last = summary
     for (const cb of listeners) cb(summary)
@@ -185,6 +250,9 @@ export async function syncNow(): Promise<SyncSummary> {
   })()
   try {
     return await running
+  } catch (e) {
+    setPhase({ kind: 'idle' })
+    throw e
   } finally {
     running = null
   }

@@ -203,6 +203,41 @@ try {
   const cMarks2 = await countMarks(C.page)
   check('设备A 删的书签没在设备C 复活', cMarks2 === 0, `${cMarks2} 条`)
 
+  /* ---------------------------------------------- 第二步：云端书籍文件 */
+  console.log('\n[书籍云端存储]')
+  const D = await newDevice('D')
+  await signIn(D.page)
+  await closeSettings(D.page)
+  // D 是全新设备，一个文件都不导入
+  await syncNow(D.page)
+
+  const cloudCards = await D.page.$$eval('.cloud-cover', (e) => e.length)
+  check('全新设备看到云端书目', cloudCards === 1, `${cloudCards} 本`)
+
+  const cloudTitle = await D.page.$eval('.cloud-cover .cloud-title', (e) => e.textContent)
+  check('云端书目显示书名', cloudTitle.includes('测试书'), cloudTitle)
+
+  // 点一下就应该下载 → 本地解析 → 直接进阅读页
+  await D.page.click('.cloud-cover')
+  await D.page.waitForSelector('.reader', { timeout: 60000 })
+  check('点击云端书直接下载并打开', true)
+
+  await wait(2500)
+  const dChapter = await D.page.$eval('.now-title', (e) => e.textContent)
+  const dIdx = await D.page.$eval('.sent.current', (e) => Number(e.dataset.si))
+  check('下载后落在正确的进度上', dChapter.includes('第一章') && dIdx === 4, `${dChapter} 第 ${dIdx} 句`)
+
+  const dSentences = await D.page.$$eval('.sent', (e) => e.length)
+  check('正文在本地解析成功', dSentences >= 8, `${dSentences} 句`)
+
+  await D.page.click('.side-book .btn')
+  await D.page.waitForSelector('.library')
+  const localCards = await D.page.$$eval('.card-cover:not(.cloud-cover)', (e) => e.length)
+  const stillCloud = await D.page.$$eval('.cloud-cover', (e) => e.length)
+  check('下载后进入本地书架', localCards === 1, `${localCards} 本`)
+  check('不再重复显示为云端书', stillCloud === 0, `${stillCloud} 本`)
+  await D.browser.close()
+
   /* ---------------------------------------------- 未登录仍是纯本地 */
   const guest = await newDevice('guest')
   const hasLocalOnly = await guest.page.evaluate(() => !!document.querySelector('.empty'))

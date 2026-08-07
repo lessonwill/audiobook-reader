@@ -4,7 +4,16 @@ import Reader from './components/Reader'
 import SettingsPanel from './components/SettingsPanel'
 import { authStatus } from './lib/cloud'
 import { deleteBook, getAllProgress, listBooks, loadSettings, saveSettings } from './lib/db'
-import { installFlushHooks, onSynced, setSyncEnabled, syncNow } from './lib/sync'
+import {
+  importCloudBook,
+  installFlushHooks,
+  onPhase,
+  onSynced,
+  setSyncEnabled,
+  syncNow,
+  type Phase,
+} from './lib/sync'
+import type { CloudBookState } from './lib/cloudTypes'
 import { importFile } from './lib/import'
 import type { BookMeta, Progress, Settings } from './lib/types'
 import { DEFAULT_SETTINGS } from './lib/types'
@@ -16,6 +25,7 @@ export default function App() {
   const [progress, setProgress] = useState<Record<string, Progress>>({})
   const [current, setCurrent] = useState<BookMeta | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
+  const [cloudOnly, setCloudOnly] = useState<CloudBookState[]>([])
   const [showSettings, setShowSettings] = useState(false)
 
   const refresh = useCallback(async () => {
@@ -45,9 +55,25 @@ export default function App() {
     () =>
       onSynced((s) => {
         void refresh()
+        setCloudOnly(s.cloudOnly)
         if (s.settingsUpdated) void loadSettings().then(setSettings)
       }),
     [refresh],
+  )
+
+  /* 同步/上传/下载进行中时在书架顶部给个提示 */
+  useEffect(
+    () =>
+      onPhase((p: Phase) => {
+        const text: Record<Phase['kind'], string | null> = {
+          idle: null,
+          syncing: '正在同步…',
+          uploading: `正在上传书籍到云端：${p.detail ?? ''}`,
+          downloading: `正在从云端下载：${p.detail ?? ''}`,
+        }
+        setBusy(text[p.kind])
+      }),
+    [],
   )
 
   /* 主题跟随设置，书架和阅读页共用 */
@@ -110,6 +136,18 @@ export default function App() {
     }
   }
 
+  const handleDownload = async (state: CloudBookState) => {
+    try {
+      const id = await importCloudBook(state)
+      const list = await refresh()
+      const fresh = list.find((b) => b.id === id)
+      if (fresh) openBook(fresh)
+    } catch (e) {
+      setBusy(`下载失败：${(e as Error).message}`)
+      setTimeout(() => setBusy(null), 4000)
+    }
+  }
+
   const handleDelete = async (b: BookMeta) => {
     if (!confirm(`从书架删除《${b.title}》？阅读进度和书签会一起清掉。`)) return
     await deleteBook(b.id)
@@ -133,9 +171,11 @@ export default function App() {
           books={books}
           progress={progress}
           busy={busy}
+          cloudOnly={cloudOnly}
           onImport={(files) => void handleImport(files)}
           onOpen={openBook}
           onDelete={(b) => void handleDelete(b)}
+          onDownload={(c) => void handleDownload(c)}
           onOpenSettings={() => setShowSettings(true)}
         />
       )}

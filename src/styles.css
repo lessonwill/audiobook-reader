@@ -1086,3 +1086,28 @@ body[data-theme='dark'] .warn {
     opacity: 1;
   }
 }
+
+/* 云端书：还没下到本机，用虚线框和渐变区分开 */
+.cloud-cover {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 14px 12px;
+  border: 2px dashed var(--line);
+  background: var(--panel-2);
+  color: var(--muted);
+  box-shadow: none;
+}
+.cloud-cover:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.cloud-title {
+  font-family: var(--serif);
+  font-size: 17px;
+  line-height: 1.35;
+  color: var(--text);
+}
+.cloud-hint {
+  font-size: 12px;
+}

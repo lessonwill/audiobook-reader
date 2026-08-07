@@ -17,7 +17,16 @@ import {
   SESSION_COOKIE,
   verifySession,
 } from './auth'
-import { KEY, readJson, sync, writeJson, type StoredUser } from './store'
+import {
+  KEY,
+  MAX_BOOK_BYTES,
+  markUploaded,
+  readJson,
+  sync,
+  validHash,
+  writeJson,
+  type StoredUser,
+} from './store'
 import {
   buildWssUrl,
   generateSecMsGec,
@@ -298,6 +307,52 @@ async function handleAuth(req: Request, env: Env, path: string): Promise<Respons
   return json({ user: username }, 200, { 'Set-Cookie': sessionCookie(token) })
 }
 
+/* ------------------------------------------------------------ 书籍文件 */
+
+async function handleBook(req: Request, env: Env, hash: string): Promise<Response> {
+  const user = await currentUser(req, env)
+  if (!user) return json({ error: '未登录' }, 401)
+  if (!validHash(hash)) return json({ error: '书籍 id 不合法' }, 400)
+  const key = KEY.book(hash)
+
+  if (req.method === 'GET') {
+    const obj = await env.BUCKET.get(key)
+    if (!obj) return json({ error: '云端没有这本书的文件' }, 404)
+    return new Response(obj.body, {
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': String(obj.size),
+        // 内容寻址，文件永不变
+        'Cache-Control': 'private, max-age=31536000, immutable',
+      },
+    })
+  }
+
+  if (req.method === 'PUT') {
+    const size = Number(req.headers.get('Content-Length') ?? 0)
+    if (size > MAX_BOOK_BYTES) {
+      return json({ error: `文件太大（上限 ${MAX_BOOK_BYTES / 1024 / 1024} MB）` }, 413)
+    }
+    if (await env.BUCKET.head(key)) {
+      // 内容寻址：同样的哈希必然是同一份文件，直接秒传
+      await markUploaded(env.BUCKET, hash)
+      return json({ ok: true, deduped: true })
+    }
+    if (!req.body) return json({ error: '请求体为空' }, 400)
+    // 交给 R2 校验 SHA-256：我们自己算会超出 10ms CPU 限制
+    await env.BUCKET.put(key, req.body, { sha256: hash })
+    await markUploaded(env.BUCKET, hash)
+    return json({ ok: true, deduped: false })
+  }
+
+  if (req.method === 'DELETE') {
+    await env.BUCKET.delete(key)
+    return json({ ok: true })
+  }
+
+  return json({ error: '不支持的方法' }, 405)
+}
+
 async function handleSync(req: Request, env: Env): Promise<Response> {
   const user = await currentUser(req, env)
   if (!user) return json({ error: '未登录' }, 401)
@@ -327,14 +382,15 @@ export default {
     }
     if (url.pathname === '/api/voices') return handleVoices(ctx)
     // 账号与同步是同源专用，不带 CORS 头（带 * 时浏览器不会发 Cookie）
-    if (url.pathname.startsWith('/api/auth/') || url.pathname === '/api/sync') {
+    const bookMatch = url.pathname.match(/^\/api\/books\/([^/]+)$/)
+    if (url.pathname.startsWith('/api/auth/') || url.pathname === '/api/sync' || bookMatch) {
       const misconfigured = configError(env)
       if (misconfigured) return misconfigured
-      return guarded(() =>
-        url.pathname === '/api/sync'
-          ? handleSync(req, env)
-          : handleAuth(req, env, url.pathname),
-      )
+      return guarded(() => {
+        if (bookMatch) return handleBook(req, env, bookMatch[1])
+        if (url.pathname === '/api/sync') return handleSync(req, env)
+        return handleAuth(req, env, url.pathname)
+      })
     }
     if (url.pathname.startsWith('/api/')) return bad('接口不存在', 404)
 

@@ -48,6 +48,22 @@ export function validHash(h: string): boolean {
   return /^[0-9a-f]{64}$/.test(h)
 }
 
+/** 单本书上限。Workers 免费版请求体上限 100MB，这里留足余量 */
+export const MAX_BOOK_BYTES = 50 * 1024 * 1024
+
+/** 文件传上来后，把该书状态标记为已上云，好让别的设备知道能下载了 */
+export async function markUploaded(bucket: R2Bucket, hash: string): Promise<void> {
+  const key = KEY.state(hash)
+  const state = await readJson<CloudBookState>(bucket, key)
+  if (!state) return // 状态会在下次同步时补齐
+  if (state.meta.uploaded) return
+  await writeJson(bucket, key, {
+    ...state,
+    meta: { ...state.meta, uploaded: true },
+    metaUpdatedAt: Date.now(),
+  })
+}
+
 async function listStateKeys(bucket: R2Bucket): Promise<string[]> {
   const keys: string[] = []
   let cursor: string | undefined
