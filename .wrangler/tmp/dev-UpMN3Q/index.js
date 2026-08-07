@@ -585,6 +585,29 @@ function json(data, status = 200, extra = {}) {
 }
 __name(json, "json");
 var slowDown = /* @__PURE__ */ __name(() => new Promise((r) => setTimeout(r, 600)), "slowDown");
+function configError(env) {
+  if (!env.AUTH_SECRET) {
+    return json(
+      {
+        error: "\u670D\u52A1\u7AEF\u6CA1\u6709\u914D\u7F6E AUTH_SECRET\u3002\u8BF7\u5728 Cloudflare \u63A7\u5236\u53F0 Workers & Pages \u2192 audiobook-reader \u2192 Settings \u2192 Variables and Secrets \u6DFB\u52A0\u4E00\u4E2A\u7C7B\u578B\u4E3A Secret \uFF08\u52A0\u5BC6\uFF09\u7684\u53D8\u91CF AUTH_SECRET\u3002\u6CE8\u610F\u5FC5\u987B\u662F Secret\uFF0C\u660E\u6587 Variable \u4F1A\u5728\u4E0B\u6B21\u90E8\u7F72\u65F6\u88AB\u8986\u76D6\u6389\u3002"
+      },
+      500
+    );
+  }
+  if (!env.BUCKET) {
+    return json({ error: "\u670D\u52A1\u7AEF\u6CA1\u6709\u7ED1\u5B9A R2 \u6876\uFF08BUCKET\uFF09" }, 500);
+  }
+  return null;
+}
+__name(configError, "configError");
+async function guarded(fn) {
+  try {
+    return await fn();
+  } catch (e) {
+    return json({ error: `\u670D\u52A1\u7AEF\u51FA\u9519\uFF1A${e.message}` }, 500);
+  }
+}
+__name(guarded, "guarded");
 var VALID_USERNAME = /^[A-Za-z0-9_.@-]{2,64}$/;
 var VALID_DK = /^[0-9a-f]{64}$/;
 async function currentUser(req, env) {
@@ -669,8 +692,13 @@ var worker_default = {
       return handleTts(req, ctx);
     }
     if (url.pathname === "/api/voices") return handleVoices(ctx);
-    if (url.pathname.startsWith("/api/auth/")) return handleAuth(req, env, url.pathname);
-    if (url.pathname === "/api/sync") return handleSync(req, env);
+    if (url.pathname.startsWith("/api/auth/") || url.pathname === "/api/sync") {
+      const misconfigured = configError(env);
+      if (misconfigured) return misconfigured;
+      return guarded(
+        () => url.pathname === "/api/sync" ? handleSync(req, env) : handleAuth(req, env, url.pathname)
+      );
+    }
     if (url.pathname.startsWith("/api/")) return bad("\u63A5\u53E3\u4E0D\u5B58\u5728", 404);
     return env.ASSETS.fetch(req);
   }

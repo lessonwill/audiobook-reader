@@ -197,6 +197,37 @@ function json(data: unknown, status = 200, extra: Record<string, string> = {}): 
 /** 登录失败时拖一下，给暴力破解加成本（等待不计入 CPU 时间） */
 const slowDown = () => new Promise((r) => setTimeout(r, 600))
 
+/**
+ * 配置缺失要给出能直接照做的提示。
+ * 没有它时空密钥会让 HMAC importKey 抛异常，表现为一个看不出所以然的 500。
+ */
+function configError(env: Env): Response | null {
+  if (!env.AUTH_SECRET) {
+    return json(
+      {
+        error:
+          '服务端没有配置 AUTH_SECRET。请在 Cloudflare 控制台 Workers & Pages → ' +
+          'audiobook-reader → Settings → Variables and Secrets 添加一个类型为 Secret ' +
+          '（加密）的变量 AUTH_SECRET。注意必须是 Secret，明文 Variable 会在下次部署时被覆盖掉。',
+      },
+      500,
+    )
+  }
+  if (!env.BUCKET) {
+    return json({ error: '服务端没有绑定 R2 桶（BUCKET）' }, 500)
+  }
+  return null
+}
+
+/** 意料之外的异常也要带上原因，否则线上只能看到一个 500 */
+async function guarded(fn: () => Promise<Response>): Promise<Response> {
+  try {
+    return await fn()
+  } catch (e) {
+    return json({ error: `服务端出错：${(e as Error).message}` }, 500)
+  }
+}
+
 const VALID_USERNAME = /^[A-Za-z0-9_.@-]{2,64}$/
 /** 客户端 PBKDF2 的输出，64 位十六进制 */
 const VALID_DK = /^[0-9a-f]{64}$/
@@ -296,8 +327,15 @@ export default {
     }
     if (url.pathname === '/api/voices') return handleVoices(ctx)
     // 账号与同步是同源专用，不带 CORS 头（带 * 时浏览器不会发 Cookie）
-    if (url.pathname.startsWith('/api/auth/')) return handleAuth(req, env, url.pathname)
-    if (url.pathname === '/api/sync') return handleSync(req, env)
+    if (url.pathname.startsWith('/api/auth/') || url.pathname === '/api/sync') {
+      const misconfigured = configError(env)
+      if (misconfigured) return misconfigured
+      return guarded(() =>
+        url.pathname === '/api/sync'
+          ? handleSync(req, env)
+          : handleAuth(req, env, url.pathname),
+      )
+    }
     if (url.pathname.startsWith('/api/')) return bad('接口不存在', 404)
 
     // 其余交给静态资源（正常情况下 assets 已经先命中，这里是兜底）
