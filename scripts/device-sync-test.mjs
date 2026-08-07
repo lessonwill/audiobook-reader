@@ -7,6 +7,14 @@ const EPUB = fileURLToPath(new URL('../fixtures/测试书.epub', import.meta.url
 const USER = 'nathan'
 const PASS = 'test-password-123'
 
+// 注册是一次性的：误打生产就会把唯一账号占掉，且无法撤销
+if (!/^https?:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/.test(URL_BASE) && !process.env.ALLOW_REMOTE) {
+  console.error(
+    `拒绝对非本地地址运行：${URL_BASE}\n它会注册账号（注册只有一次机会）。确实要跑请设 ALLOW_REMOTE=1。`,
+  )
+  process.exit(1)
+}
+
 let failures = 0
 const check = (name, ok, detail = '') => {
   console.log(`${ok ? '  ok  ' : ' FAIL '} ${name}${detail ? ` — ${detail}` : ''}`)
