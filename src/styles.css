@@ -456,6 +456,24 @@ body[data-theme='dark'] .warn {
   flex: none;
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
 }
+.side-cover.cover-fallback {
+  padding: 6px;
+  overflow: hidden;
+}
+.side-cover .cover-fallback-title {
+  font-size: 10px;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.side-cover .cover-fallback-author {
+  font-size: 8px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .side-meta {
   min-width: 0;
 }

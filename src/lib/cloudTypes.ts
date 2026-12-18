@@ -26,7 +26,7 @@ export interface CloudBookmark {
 export interface CloudBookMeta {
   title: string
   author: string
-  format: 'epub' | 'txt'
+  format: 'epub' | 'txt' | 'mobi' | 'azw' | 'azw3' | 'amz3'
   fileName: string
   fileSize: number
   chapterCount: number

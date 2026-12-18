@@ -1,10 +1,11 @@
-import { putBook, listBooks } from './db'
+import { putBook, listBooks, getBook, replaceBookParsed } from './db'
 import { sha256Hex } from './hash'
 import { parseEpub } from './epub'
+import { MOBI_PARSER_VERSION, parseMobi } from './mobi'
 import { parseTxt } from './txt'
-import type { BookMeta, BookRecord, Chapter, ParsedBook } from './types'
+import type { BookFormat, BookMeta, BookRecord, Chapter, ParsedBook } from './types'
 
-export const ACCEPTED = '.epub,.txt'
+export const ACCEPTED = '.epub,.txt,.md,.mobi,.azw,.azw3,.amz3'
 
 export interface ImportResult {
   meta: BookMeta
@@ -25,13 +26,17 @@ export async function importFile(file: File): Promise<ImportResult> {
   const ext = extname(file.name)
 
   let parsed: ParsedBook
+  let parserVersion: number | undefined
   if (ext === 'epub') {
     parsed = await parseEpub(file)
   } else if (ext === 'txt' || ext === 'text' || ext === 'md') {
     parsed = await parseTxt(file, file.name)
-  } else if (['mobi', 'azw', 'azw3', 'pdf', 'fb2'].includes(ext)) {
+  } else if (ext === 'mobi' || ext === 'azw' || ext === 'azw3' || ext === 'amz3') {
+    parsed = await parseMobi(file, file.name)
+    parserVersion = MOBI_PARSER_VERSION
+  } else if (['pdf', 'fb2'].includes(ext)) {
     throw new Error(
-      `暂不支持 .${ext}。第一版只在浏览器本地解析 EPUB / TXT，请先用 Calibre 转成 EPUB。`,
+      `暂不支持 .${ext}。请先用 Calibre 转成 EPUB、TXT、MOBI、AZW3 或 AMZ3。`,
     )
   } else {
     throw new Error(`无法识别的文件类型：${file.name}`)
@@ -41,7 +46,16 @@ export async function importFile(file: File): Promise<ImportResult> {
   const hash = await sha256Hex(file)
   const existing = await listBooks()
   const dup = existing.find((b) => b.hash === hash)
-  if (dup) return { meta: dup, duplicate: true }
+  if (dup) {
+    if (parserVersion && (dup.parserVersion ?? 0) < parserVersion) {
+      const rec = await getBook(dup.id)
+      if (rec) {
+        const updated = await replaceBookParsed(rec.id, parsed, parserVersion)
+        if (updated) return { meta: updated, duplicate: true }
+      }
+    }
+    return { meta: dup, duplicate: true }
+  }
 
   const id = newId()
   const now = Date.now()
@@ -60,7 +74,8 @@ export async function importFile(file: File): Promise<ImportResult> {
     title: parsed.title,
     author: parsed.author,
     language: parsed.language,
-    format: ext === 'epub' ? 'epub' : 'txt',
+    parserVersion,
+    format: (ext === 'text' || ext === 'md' ? 'txt' : ext) as BookFormat,
     fileName: file.name,
     fileSize: file.size,
     addedAt: now,

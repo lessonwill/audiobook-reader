@@ -10,7 +10,7 @@ const THEMES: { key: Theme; label: string }[] = [
   { key: 'dark', label: '夜间' },
 ]
 
-const SAMPLE = '这是一段试听。中英混排时，会自动切换到 English voice 再切回中文。'
+const SAMPLE = '这是一段试听。中英混排时，用同一个声音读 English words 会更连贯。'
 
 interface Props {
   settings: Settings
@@ -131,6 +131,22 @@ export default function SettingsPanel({ settings, onChange, onClose, onAuthChang
               : '用你设备自带的语音引擎，完全离线、零延迟，但音质取决于系统装了什么语音包。'}
           </p>
 
+
+          <Row label="混排音色">
+            <label className="switch">
+              <input
+                type="checkbox"
+                checked={settings.singleVoiceMixed}
+                onChange={(e) => onChange({ singleVoiceMixed: e.target.checked })}
+              />
+              <span />
+            </label>
+          </Row>
+
+          <p className="tip compact">
+            开启后，中英文夹杂的句子会统一用主音色朗读；关闭后才按语种切换中英文音色。
+          </p>
+
           {!isCloud && !ttsSupported() && (
             <div className="warn">
               这个浏览器没有 Web Speech API，无法用系统音色朗读。切到「云端神经音色」即可。
@@ -162,10 +178,11 @@ export default function SettingsPanel({ settings, onChange, onClose, onAuthChang
 
               <Row
                 label="英文音色"
-                hint={loadingVoices ? '加载中…' : `${cloudEn.length} 个可用`}
+                hint={settings.singleVoiceMixed ? '混排时沿用中文音色' : loadingVoices ? '加载中…' : `${cloudEn.length} 个可用`}
               >
                 <select
                   value={settings.cloudEnVoice}
+                  disabled={settings.singleVoiceMixed}
                   onChange={(e) => onChange({ cloudEnVoice: e.target.value })}
                 >
                   {!cloudEn.some((v) => v.name === settings.cloudEnVoice) && (
@@ -205,9 +222,13 @@ export default function SettingsPanel({ settings, onChange, onClose, onAuthChang
                 </select>
               </Row>
 
-              <Row label="英文音色" hint={`${enVoices.length} 个可用`}>
+              <Row
+                label="英文音色"
+                hint={settings.singleVoiceMixed ? '混排时沿用中文音色' : `${enVoices.length} 个可用`}
+              >
                 <select
                   value={settings.enVoiceURI}
+                  disabled={settings.singleVoiceMixed}
                   onChange={(e) => onChange({ enVoiceURI: e.target.value })}
                 >
                   <option value="">自动选择</option>

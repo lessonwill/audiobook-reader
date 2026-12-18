@@ -141,7 +141,7 @@ export default function Library({
       {books.length === 0 && cloudOnly.length === 0 ? (
         <div className="empty" onClick={() => inputRef.current?.click()}>
           <div className="empty-icon">＋</div>
-          <h3>把 EPUB 或 TXT 拖进来</h3>
+          <h3>把 EPUB、TXT、MOBI、AZW3 或 AMZ3 拖进来</h3>
           <p>解析、朗读、进度全部在本地完成，离线也能用。</p>
         </div>
       ) : (
@@ -217,7 +217,7 @@ export default function Library({
 
       {dragging && (
         <div className="drop-overlay">
-          <div className="drop-box">松手即可导入 EPUB / TXT</div>
+          <div className="drop-box">松手即可导入 EPUB / TXT / MOBI / AZW3 / AMZ3</div>
         </div>
       )}
     </div>

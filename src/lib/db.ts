@@ -1,6 +1,7 @@
 import type {
   BookMeta,
   BookRecord,
+  ParsedBook,
   Bookmark,
   Chapter,
   Progress,
@@ -96,6 +97,47 @@ export async function putBook(rec: BookRecord, chapters: Chapter[]): Promise<voi
     t.objectStore(STORE_BOOKS).put(rec)
     const cs = t.objectStore(STORE_CHAPTERS)
     for (const c of chapters) cs.put(c)
+  })
+}
+
+
+export async function replaceBookParsed(
+  id: string,
+  parsed: ParsedBook,
+  parserVersion: number,
+): Promise<BookMeta | undefined> {
+  return tx([STORE_BOOKS, STORE_CHAPTERS], 'readwrite', async (t) => {
+    const books = t.objectStore(STORE_BOOKS)
+    const rec = await wrap(books.get(id) as IDBRequest<BookRecord | undefined>)
+    if (!rec) return undefined
+
+    const chapters: Chapter[] = parsed.chapters.map((c, index) => ({
+      bookId: id,
+      index,
+      title: c.title || `第 ${index + 1} 章`,
+      blocks: c.blocks,
+      sentenceCount: c.blocks.reduce((n, b) => n + b.sentences.length, 0),
+    }))
+    const counts = chapters.map((c) => c.sentenceCount)
+    const next: BookRecord = {
+      ...rec,
+      title: parsed.title || rec.title,
+      author: parsed.author || rec.author,
+      language: parsed.language || rec.language,
+      parserVersion,
+      chapterCount: chapters.length,
+      chapterTitles: chapters.map((c) => c.title),
+      chapterSentenceCounts: counts,
+      totalSentences: counts.reduce((a, b) => a + b, 0),
+      cover: parsed.cover ?? rec.cover,
+    }
+
+    const cs = t.objectStore(STORE_CHAPTERS)
+    const oldKeys = await wrap(cs.getAllKeys(IDBKeyRange.bound([id, -Infinity], [id, Infinity])))
+    for (const k of oldKeys) cs.delete(k)
+    for (const c of chapters) cs.put(c)
+    books.put(next)
+    return toMeta(next)
   })
 }
 

@@ -213,7 +213,15 @@ export async function importCloudBook(state: CloudBookState): Promise<string> {
   try {
     const blob = await downloadBook(state.hash)
     const file = new File([blob], state.meta.fileName, {
-      type: state.meta.format === 'epub' ? 'application/epub+zip' : 'text/plain',
+      type:
+        state.meta.format === 'epub'
+          ? 'application/epub+zip'
+          : state.meta.format === 'mobi' ||
+              state.meta.format === 'azw' ||
+              state.meta.format === 'azw3' ||
+              state.meta.format === 'amz3'
+            ? 'application/x-mobipocket-ebook'
+            : 'text/plain',
     })
     const { meta } = await importFile(file)
     // 立刻同步一次，把云端的进度和书签认领过来
