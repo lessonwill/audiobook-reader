@@ -1,3 +1,4 @@
+import { pcmWav } from './wav'
 import { silentWavUrl } from './wake'
 import { sanitizeForSpeech } from './segment'
 import type { SpeechEngine, SpeakHandlers, VoicePrefs } from './tts'
@@ -16,6 +17,7 @@ export class RemoteSpeaker implements SpeechEngine {
   private audio: HTMLAudioElement | null = null
   private token = 0
   private handlers: SpeakHandlers | null = null
+  private narration = new Map<string, Promise<Blob>>()
   private prefetched = new Set<string>()
   private rate = 1
   private volume = 1
@@ -73,8 +75,27 @@ export class RemoteSpeaker implements SpeechEngine {
     this.objectUrl = null
   }
 
-  private async fetchAudio(url: string): Promise<Blob> {
-    const res = await fetch(url)
+  private requestAudio(text: string, prefs: VoicePrefs): Promise<Blob> {
+    if (prefs.engine !== 'openai') return this.fetchAudio(this.url(text, prefs))
+    const body = JSON.stringify({ text, voice: prefs.openaiVoice, quality: prefs.openaiQuality })
+    const pending = this.narration.get(body)
+    if (pending) return pending
+    const audio = this.fetchAudio('/api/openai/speech', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body,
+    })
+    this.narration.set(body, audio)
+    // Share prefetch and playback, retaining only a few recent clips.
+    if (this.narration.size > 3) this.narration.delete(this.narration.keys().next().value!)
+    void audio.catch(() => {
+      if (this.narration.get(body) === audio) this.narration.delete(body)
+    })
+    return audio
+  }
+
+  private async fetchAudio(url: string, init?: RequestInit): Promise<Blob> {
+    const res = await fetch(url, init)
     const type = res.headers.get('content-type') ?? ''
     if (!res.ok || !type.startsWith('audio/')) {
       let detail = `HTTP ${res.status}`
@@ -86,6 +107,18 @@ export class RemoteSpeaker implements SpeechEngine {
         if (text) detail = text.slice(0, 120)
       }
       throw new Error(detail)
+    }
+    if (type === 'audio/basic') {
+      // Decode G.711 mu-law locally so Safari only has to play standard PCM WAV.
+      const raw = new Uint8Array(await res.arrayBuffer())
+      const wav = pcmWav(8000, raw.length * 2)
+      const view = new DataView(wav, 44)
+      for (let i = 0; i < raw.length; i++) {
+        const value = raw[i] ^ 0xff
+        const magnitude = (((value & 15) * 8 + 132) << ((value >> 4) & 7)) - 132
+        view.setInt16(i * 2, value & 128 ? -magnitude : magnitude, true)
+      }
+      return new Blob([wav], { type: 'audio/wav' })
     }
     return res.blob()
   }
@@ -140,7 +173,7 @@ export class RemoteSpeaker implements SpeechEngine {
     a.muted = false
     this.applyRate()
     this.clearObjectUrl()
-    void this.fetchAudio(this.url(text, prefs))
+    void this.requestAudio(text, prefs)
       .then((blob) => {
         if (token !== this.token) return
         this.objectUrl = URL.createObjectURL(blob)
@@ -162,6 +195,11 @@ export class RemoteSpeaker implements SpeechEngine {
 
   /** 提前把下一句拉进浏览器缓存，换句时不卡顿 */
   prefetch(text: string, prefs: VoicePrefs) {
+    if (prefs.engine === 'openai') {
+      const clean = sanitizeForSpeech(text)
+      if (clean) void this.requestAudio(clean, prefs).catch(() => {})
+      return
+    }
     const url = this.url(text, prefs)
     if (this.prefetched.has(url)) return
     // 只留最近若干条，避免长时间朗读把集合撑大
@@ -188,6 +226,7 @@ export class RemoteSpeaker implements SpeechEngine {
   }
 
   stop() {
+    this.narration.clear()
     this.token++
     this._speaking = false
     this._paused = false

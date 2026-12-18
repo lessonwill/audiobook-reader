@@ -1,6 +1,10 @@
+import type { Settings } from './types'
 import { detectLang, sanitizeForSpeech, splitLangRuns, type Lang, type LangRun } from './segment'
 
 export interface VoicePrefs {
+  engine: Settings['engine']
+  openaiVoice: Settings['openaiVoice']
+  openaiQuality: Settings['openaiQuality']
   rate: number
   volume: number
   pitch: number

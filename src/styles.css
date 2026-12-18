@@ -948,6 +948,9 @@ body[data-theme='dark'] .warn {
   padding: 6px 14px;
   font-size: 13px;
 }
+.engine-options button {
+  padding-inline: clamp(3px, 1.6vw, 10px);
+}
 .seg button.on {
   background: var(--accent);
   color: #fff;
