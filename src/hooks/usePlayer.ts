@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { getBook, getChapter, getProgress, putProgress, touchBook } from '../lib/db'
+import { getBook, getChapter, getProgress, putProgress, replaceBookParsed, touchBook } from '../lib/db'
 import { EpubImageLoader } from '../lib/epub'
+import { MOBI_PARSER_VERSION, parseMobi } from '../lib/mobi'
 import { computePercent } from '../lib/import'
 import { relocate } from '../lib/cloudMerge'
 import { RemoteSpeaker } from '../lib/remoteTts'
@@ -45,7 +46,10 @@ export interface Player {
 }
 
 export function usePlayer(book: BookMeta, settings: Settings): Player {
-  const titles = book.chapterTitles
+  const [localTitles, setLocalTitles] = useState(book.chapterTitles)
+  const [localChapterCount, setLocalChapterCount] = useState(book.chapterCount)
+  const [localCounts, setLocalCounts] = useState(book.chapterSentenceCounts)
+  const titles = localTitles
   const [chapter, setChapter] = useState<Chapter | null>(null)
   const [chapterIndex, setChapterIndex] = useState(0)
   const [sentenceIndex, setSentenceIndex] = useState(0)
@@ -109,7 +113,7 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
 
   const loadChapter = useCallback(
     async (index: number, startSentence = 0, autoplay = false) => {
-      const clamped = Math.max(0, Math.min(index, book.chapterCount - 1))
+      const clamped = Math.max(0, Math.min(index, localChapterCount - 1))
       setLoading(true)
       const c = await getChapter(book.id, clamped)
       setLoading(false)
@@ -132,7 +136,7 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
       setSentenceIndex(si)
       if (autoplay) startRef.current(si)
     },
-    [book.id, book.chapterCount],
+    [book.id, localChapterCount],
   )
   loadRef.current = loadChapter
 
@@ -152,12 +156,12 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
       finishBook()
       return
     }
-    if (settingsRef.current.autoNextChapter && next < book.chapterCount) {
+    if (settingsRef.current.autoNextChapter && next < localChapterCount) {
       void loadRef.current(next, 0, true)
       return
     }
     finishBook()
-  }, [book.chapterCount, finishBook])
+  }, [localChapterCount, finishBook])
 
   const startSentence = useCallback(
     (index: number) => {
@@ -258,13 +262,13 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
     moved.current = true
     const i = sentenceIndexRef.current + 1
     if (i >= sentencesRef.current.length) {
-      if (chapterIndexRef.current + 1 < book.chapterCount) {
+      if (chapterIndexRef.current + 1 < localChapterCount) {
         void loadRef.current(chapterIndexRef.current + 1, 0, statusRef.current === 'playing')
       }
       return
     }
     jumpTo(i)
-  }, [book.chapterCount, jumpTo])
+  }, [localChapterCount, jumpTo])
 
   const prevSentence = useCallback(() => {
     moved.current = true
@@ -352,10 +356,23 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
     void (async () => {
       const [prog, rec] = await Promise.all([
         getProgress(book.id),
-        book.format === 'epub' ? getBook(book.id) : Promise.resolve(undefined),
+        getBook(book.id),
       ])
       if (!alive) return
-      if (rec?.file) setImages(new EpubImageLoader(rec.file))
+      if (rec?.file && book.format === 'epub') setImages(new EpubImageLoader(rec.file))
+      if (rec?.file && ['mobi', 'azw', 'azw3', 'amz3'].includes(book.format) && (rec.parserVersion ?? 0) < MOBI_PARSER_VERSION) {
+        try {
+          const parsed = await parseMobi(rec.file, rec.fileName)
+          const updated = await replaceBookParsed(book.id, parsed, MOBI_PARSER_VERSION)
+          if (updated && alive) {
+            setLocalTitles(updated.chapterTitles)
+            setLocalChapterCount(updated.chapterCount)
+            setLocalCounts(updated.chapterSentenceCounts)
+          }
+        } catch (e) {
+          if (alive) setError(`重新解析 MOBI/AZW3 失败：${(e as Error).message}`)
+        }
+      }
       anchorRef.current = prog?.anchor ?? ''
       await loadChapter(prog?.chapterIndex ?? 0, prog?.sentenceIndex ?? 0, false)
       void touchBook(book.id)
@@ -392,16 +409,16 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
         sentenceIndex,
         // 存下当前句开头，供分句规则变化后重新定位
         anchor: (sentencesRef.current[sentenceIndex] ?? '').slice(0, 20),
-        percent: computePercent(book.chapterSentenceCounts, chapterIndex, sentenceIndex),
+        percent: computePercent(localCounts, chapterIndex, sentenceIndex),
         updatedAt: Date.now(),
       }).then(markDirty)
     }, 700)
     return () => window.clearTimeout(timer)
-  }, [book.id, book.chapterSentenceCounts, chapterIndex, sentenceIndex])
+  }, [book.id, localCounts, chapterIndex, sentenceIndex])
 
   const percent = useMemo(
-    () => computePercent(book.chapterSentenceCounts, chapterIndex, sentenceIndex),
-    [book.chapterSentenceCounts, chapterIndex, sentenceIndex],
+    () => computePercent(localCounts, chapterIndex, sentenceIndex),
+    [localCounts, chapterIndex, sentenceIndex],
   )
 
   return {

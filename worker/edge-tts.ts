@@ -10,10 +10,12 @@
  * 连接方式由调用方通过 connect 回调注入。
  */
 
+import { cs64Digest } from './cs64'
+
 export const TRUSTED_CLIENT_TOKEN = '6A5AA1D4EAFF4E9FB37E23D68491D6F4'
 const BASE = 'speech.platform.bing.com/consumer/speech/synthesize/readaloud'
 const CHROMIUM_VERSION = '143.0.3650.75'
-const SEC_MS_GEC_VERSION = `1-${CHROMIUM_VERSION}`
+export const SEC_MS_GEC_VERSION = `2-${CHROMIUM_VERSION}`
 /** 1601-01-01 到 1970-01-01 的秒数 */
 const WIN_EPOCH = 11644473600n
 
@@ -44,7 +46,12 @@ export async function generateSecMsGec(nowMs = Date.now()): Promise<string> {
   // 转成 100 纳秒为单位的 Windows 文件时间
   ticks *= 10_000_000n
   const data = new TextEncoder().encode(`${ticks}${TRUSTED_CLIENT_TOKEN}`)
-  return hex(await crypto.subtle.digest('SHA-256', data))
+  const prefix = new TextEncoder().encode('Copyright (C) Microsoft Corporation. All rights reserved.')
+  const input = new Uint8Array(prefix.length + data.length)
+  input.set(prefix)
+  input.set(data, prefix.length)
+  const digest = await crypto.subtle.digest('SHA-256', input)
+  return hex(cs64Digest(data, new DataView(digest))) + '-' + hex(digest)
 }
 
 function uuid(): string {

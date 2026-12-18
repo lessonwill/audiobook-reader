@@ -1,3 +1,4 @@
+import { sanitizeForSpeech } from './segment'
 import type { SpeechEngine, SpeakHandlers, VoicePrefs } from './tts'
 
 /**
@@ -17,6 +18,7 @@ export class RemoteSpeaker implements SpeechEngine {
   private prefetched = new Set<string>()
   private rate = 1
   private volume = 1
+  private objectUrl: string | null = null
 
   private _speaking = false
   private _paused = false
@@ -47,10 +49,11 @@ export class RemoteSpeaker implements SpeechEngine {
 
   private url(text: string, prefs: VoicePrefs): string {
     const base = (prefs.apiBase || '').replace(/\/+$/, '')
+    const zh = prefs.cloudZhVoice || 'zh-CN-XiaoxiaoNeural'
     const q = new URLSearchParams({
-      text,
-      zh: prefs.cloudZhVoice || 'zh-CN-XiaoxiaoNeural',
-      en: prefs.cloudEnVoice || 'en-US-AriaNeural',
+      text: sanitizeForSpeech(text),
+      zh,
+      en: prefs.singleVoiceMixed ? zh : prefs.cloudEnVoice || 'en-US-AriaNeural',
     })
     return `${base}/api/tts?${q}`
   }
@@ -61,6 +64,32 @@ export class RemoteSpeaker implements SpeechEngine {
     const h = this.handlers
     this.handlers = null
     h?.onDone()
+  }
+
+  private clearObjectUrl() {
+    if (!this.objectUrl) return
+    URL.revokeObjectURL(this.objectUrl)
+    this.objectUrl = null
+  }
+
+  private async audioObjectUrl(url: string): Promise<string> {
+    const res = await fetch(url)
+    const type = res.headers.get('content-type') ?? ''
+    if (!res.ok || !type.startsWith('audio/')) {
+      let detail = `HTTP ${res.status}`
+      try {
+        const data = (await res.json()) as { error?: string }
+        if (data.error) detail = data.error
+      } catch {
+        const text = await res.text().catch(() => '')
+        if (text) detail = text.slice(0, 120)
+      }
+      throw new Error(detail)
+    }
+    const blob = await res.blob()
+    this.clearObjectUrl()
+    this.objectUrl = URL.createObjectURL(blob)
+    return this.objectUrl
   }
 
   private onError() {
@@ -99,6 +128,11 @@ export class RemoteSpeaker implements SpeechEngine {
   }
 
   speak(text: string, prefs: VoicePrefs, handlers: SpeakHandlers) {
+    text = sanitizeForSpeech(text)
+    if (!text) {
+      handlers.onDone()
+      return
+    }
     const token = ++this.token
     const a = this.el()
     this.handlers = handlers
@@ -108,18 +142,23 @@ export class RemoteSpeaker implements SpeechEngine {
     this.volume = Math.min(Math.max(prefs.volume, 0), 1)
     a.muted = false
     this.applyRate()
-    a.src = this.url(text, prefs)
-    this.applyRate()
-    a.play().catch((err: DOMException) => {
-      if (token !== this.token) return
-      this._speaking = false
-      this.handlers = null
-      handlers.onError?.(
-        err.name === 'NotAllowedError'
-          ? '浏览器拦截了自动播放，请再点一次播放按钮。'
-          : `无法播放音频：${err.message}`,
-      )
-    })
+    void this.audioObjectUrl(this.url(text, prefs))
+      .then((src) => {
+        if (token !== this.token) return
+        a.src = src
+        this.applyRate()
+        return a.play()
+      })
+      .catch((err: DOMException | Error) => {
+        if (token !== this.token) return
+        this._speaking = false
+        this.handlers = null
+        handlers.onError?.(
+          err.name === 'NotAllowedError'
+            ? '浏览器拦截了自动播放，请再点一次播放按钮。'
+            : `云端朗读失败：${err.message}`,
+        )
+      })
   }
 
   /** 提前把下一句拉进浏览器缓存，换句时不卡顿 */
@@ -156,6 +195,7 @@ export class RemoteSpeaker implements SpeechEngine {
     const a = this.audio
     if (!a) return
     a.pause()
+    this.clearObjectUrl()
     // 不清空 src：清空会触发 error 事件，也会丢掉 iOS 的播放解锁
     try {
       a.currentTime = 0

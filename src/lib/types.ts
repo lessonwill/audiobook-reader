@@ -1,4 +1,4 @@
-export type BookFormat = 'epub' | 'txt'
+export type BookFormat = 'epub' | 'txt' | 'mobi' | 'azw' | 'azw3' | 'amz3'
 
 export interface BookMeta {
   id: string
@@ -7,6 +7,8 @@ export interface BookMeta {
   title: string
   author: string
   language: string
+  /** 解析器版本；格式 parser 升级后用于自动重解析旧书 */
+  parserVersion?: number
   format: BookFormat
   fileName: string
   fileSize: number
@@ -86,6 +88,8 @@ export interface Settings {
   /** 云端音色（微软 ShortName），空 = 用默认 */
   cloudZhVoice: string
   cloudEnVoice: string
+  /** 中英混排时是否统一用主音色，避免一句话内来回换声音 */
+  singleVoiceMixed: boolean
   /** 云端接口地址，空 = 与页面同源。本地开发指向已部署的 Worker 时才需要填 */
   apiBase: string
   rate: number
@@ -110,6 +114,7 @@ export const DEFAULT_SETTINGS: Settings = {
   engine: 'browser',
   cloudZhVoice: 'zh-CN-XiaoxiaoNeural',
   cloudEnVoice: 'en-US-AriaNeural',
+  singleVoiceMixed: true,
   apiBase: '',
   rate: 1,
   volume: 1,

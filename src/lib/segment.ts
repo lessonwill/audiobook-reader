@@ -29,6 +29,30 @@ const RE_CJK = /[㐀-䶿一-鿿豈-﫿぀-ヿ]/
 const RE_LETTER = /[A-Za-zÀ-ɏ]/
 const RE_SPEAKABLE = /[㐀-䶿一-鿿豈-﫿぀-ヿA-Za-z0-9À-ɏ]/
 
+const RE_CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g
+const RE_PRIVATE = /[\ue000-\uf8ff]/g
+const RE_SYMBOL_RUN = /(?:[*#_=~^`|\\/]{2,}|[·•◆◇■□●○▲△▼▽]{2,})/g
+const RE_DECORATED_ALNUM = /[\u2460-\u24ff\u3200-\u32ff\u3300-\u33ff]/g
+const RE_UNSUPPORTED_SPEECH_CHAR = /[^\p{L}0-9\s.,!?;:'"()\[\]{}，。！？、；：‘’“”（）【】《》〈〉…—–-]/gu
+
+/**
+ * 给 TTS 的最后一道清洗：保留正文和常规标点，过滤会让语音库卡住的装饰符号。
+ */
+export function sanitizeForSpeech(input: string): string {
+  return input
+    .replace(RE_DECORATED_ALNUM, ' ')
+    .normalize('NFKC')
+    .replace(RE_CONTROL, ' ')
+    .replace(RE_PRIVATE, ' ')
+    .replace(/[\u200b-\u200f\u202a-\u202e\u2060\ufeff]/g, '')
+    .replace(RE_SYMBOL_RUN, ' ')
+    .replace(/[\u{1f000}-\u{1faff}]/gu, ' ')
+    .replace(RE_UNSUPPORTED_SPEECH_CHAR, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/\s+([，。！？、；：,.!?;:])/g, '$1')
+    .trim()
+}
+
 function isDigit(c: string): boolean {
   return c >= '0' && c <= '9'
 }

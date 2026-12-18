@@ -1,4 +1,4 @@
-import { splitLangRuns, type Lang, type LangRun } from './segment'
+import { detectLang, sanitizeForSpeech, splitLangRuns, type Lang, type LangRun } from './segment'
 
 export interface VoicePrefs {
   rate: number
@@ -10,6 +10,8 @@ export interface VoicePrefs {
   /** 云端音色（微软神经音色的 ShortName） */
   cloudZhVoice: string
   cloudEnVoice: string
+  /** 中英混排时是否统一用主音色，避免一句话内来回换声音 */
+  singleVoiceMixed: boolean
   /** 云端接口地址，空 = 与页面同源 */
   apiBase: string
 }
@@ -130,9 +132,12 @@ export class Speaker implements SpeechEngine {
       return
     }
     this.cancelInternal()
-    const runs = splitLangRuns(sentence).filter((r) => /\S/.test(r.text))
+    const clean = sanitizeForSpeech(sentence)
+    const runs = prefs.singleVoiceMixed
+      ? [{ text: clean, lang: /[㐀-䶿一-鿿豈-﫿぀-ヿ]/.test(clean) ? 'zh' : detectLang(clean) }]
+      : splitLangRuns(clean).filter((r) => /\S/.test(r.text))
     this.handlers = handlers
-    this.runs = runs.length ? runs : [{ text: sentence, lang: 'zh' }]
+    this.runs = runs.length ? runs : [{ text: clean || sentence, lang: 'zh' }]
     this.runIndex = 0
     this._speaking = true
     this._paused = false

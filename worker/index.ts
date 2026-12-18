@@ -5,7 +5,7 @@
  * 出站访问微软由 Cloudflare 边缘发起，不受访问者所在网络的影响。
  */
 import type { AuthStatus, SyncPayload } from '../src/lib/cloudTypes'
-import { splitLangRuns } from '../src/lib/segment'
+import { sanitizeForSpeech, splitLangRuns } from '../src/lib/segment'
 import {
   clearCookie,
   credentialDigest,
@@ -30,6 +30,7 @@ import {
 import {
   buildWssUrl,
   generateSecMsGec,
+  SEC_MS_GEC_VERSION,
   synthesize,
   voiceListUrl,
   WSS_HEADERS,
@@ -98,7 +99,7 @@ async function connect(): Promise<Socket> {
 
 async function handleTts(req: Request, ctx: ExecutionContext): Promise<Response> {
   const url = new URL(req.url)
-  const text = (url.searchParams.get('text') ?? '').trim()
+  const text = sanitizeForSpeech(url.searchParams.get('text') ?? '')
   const zh = url.searchParams.get('zh') ?? 'zh-CN-XiaoxiaoNeural'
   const en = url.searchParams.get('en') ?? 'en-US-AriaNeural'
 
@@ -119,11 +120,14 @@ async function handleTts(req: Request, ctx: ExecutionContext): Promise<Response>
     return res
   }
 
-  // 中英混排按语种切段，各用各的音色，共用一条连接
-  const runs: SynthRun[] = splitLangRuns(text).map((r) => ({
-    text: r.text,
-    voice: r.lang === 'zh' ? zh : en,
-  }))
+  // 中英混排默认可让前端把 en 也设成中文音色，从而整句用同一个声音。
+  const runs: SynthRun[] =
+    zh === en
+      ? [{ text, voice: zh }]
+      : splitLangRuns(text).map((r) => ({
+          text: r.text,
+          voice: r.lang === 'zh' ? zh : en,
+        }))
   if (!runs.length) return bad('没有可朗读的内容')
 
   let audio: Uint8Array
@@ -166,7 +170,7 @@ async function handleVoices(ctx: ExecutionContext): Promise<Response> {
     headers: {
       ...WSS_HEADERS,
       'Sec-MS-GEC': await generateSecMsGec(),
-      'Sec-MS-GEC-Version': '1-143.0.3650.75',
+      'Sec-MS-GEC-Version': SEC_MS_GEC_VERSION,
     },
   })
   if (!upstream.ok) return bad(`拉取音色列表失败：HTTP ${upstream.status}`, 502)
