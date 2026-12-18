@@ -6,7 +6,7 @@
  * 两者都是尽力而为，失败不影响朗读本身。
  */
 
-function silentWavUrl(seconds = 1): string {
+export function silentWavUrl(seconds = 1): string {
   const sampleRate = 8000
   const channels = 1
   const bits = 16
@@ -39,9 +39,15 @@ export class WakeKeeper {
   private lock: WakeLockSentinel | null = null
   private active = false
 
-  async start() {
+  async start(useSilentTrack: boolean) {
     if (this.active) return
     this.active = true
+    if (useSilentTrack) await this.startSilentTrack()
+    if (!this.active) return
+    await this.refresh()
+  }
+
+  private async startSilentTrack() {
     try {
       if (!this.audio) {
         this.url = silentWavUrl()
@@ -53,14 +59,6 @@ export class WakeKeeper {
     } catch {
       /* 没有用户手势或被策略拒绝，忽略 */
     }
-    try {
-      this.lock = (await navigator.wakeLock?.request('screen')) ?? null
-      this.lock?.addEventListener('release', () => {
-        this.lock = null
-      })
-    } catch {
-      /* 不支持或被拒绝 */
-    }
   }
 
   async stop() {
@@ -70,12 +68,13 @@ export class WakeKeeper {
     } catch {
       /* 忽略 */
     }
+    const lock = this.lock
+    this.lock = null
     try {
-      await this.lock?.release()
+      await lock?.release()
     } catch {
       /* 忽略 */
     }
-    this.lock = null
   }
 
   /** 页面重新可见时补回 Wake Lock（系统会在切后台时自动释放） */

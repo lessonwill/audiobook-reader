@@ -176,7 +176,7 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
       sentenceIndexRef.current = i
       setSentenceIndex(i)
       setStatusBoth('playing')
-      void wake.start()
+      void wake.start(settingsRef.current.engine === 'browser')
 
       // 云端引擎提前把下一句拉进浏览器缓存，换句时才不会卡顿
       const ahead = list[i + 1]
@@ -216,7 +216,7 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
     if (statusRef.current === 'paused') {
       speakerRef.current.resume()
       setStatusBoth('playing')
-      void wake.start()
+      void wake.start(settingsRef.current.engine === 'browser')
       return
     }
     startSentence(sentenceIndexRef.current)
@@ -319,8 +319,12 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
     const wasPlaying = statusRef.current === 'playing'
     speakerRef.current.stop()
     speakerRef.current = next
-    if (wasPlaying) startSentence(sentenceIndexRef.current)
-  }, [settings.engine, browserSpeaker, cloudSpeaker, startSentence])
+    if (wasPlaying) {
+      void wake.stop()
+      next.prime()
+      startSentence(sentenceIndexRef.current)
+    }
+  }, [settings.engine, browserSpeaker, cloudSpeaker, startSentence, wake])
 
   /* -------------------------------------------------- 定时关闭 */
 

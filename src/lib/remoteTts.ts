@@ -1,3 +1,4 @@
+import { silentWavUrl } from './wake'
 import { sanitizeForSpeech } from './segment'
 import type { SpeechEngine, SpeakHandlers, VoicePrefs } from './tts'
 
@@ -59,7 +60,7 @@ export class RemoteSpeaker implements SpeechEngine {
   }
 
   private onEnded() {
-    if (!this._speaking) return
+    if (!this._speaking || !this.objectUrl || this.audio?.currentSrc !== this.objectUrl) return
     this._speaking = false
     const h = this.handlers
     this.handlers = null
@@ -72,7 +73,7 @@ export class RemoteSpeaker implements SpeechEngine {
     this.objectUrl = null
   }
 
-  private async audioObjectUrl(url: string): Promise<string> {
+  private async fetchAudio(url: string): Promise<Blob> {
     const res = await fetch(url)
     const type = res.headers.get('content-type') ?? ''
     if (!res.ok || !type.startsWith('audio/')) {
@@ -86,14 +87,11 @@ export class RemoteSpeaker implements SpeechEngine {
       }
       throw new Error(detail)
     }
-    const blob = await res.blob()
-    this.clearObjectUrl()
-    this.objectUrl = URL.createObjectURL(blob)
-    return this.objectUrl
+    return res.blob()
   }
 
   private onError() {
-    if (!this._speaking) return
+    if (!this._speaking || !this.objectUrl || this.audio?.currentSrc !== this.objectUrl) return
     this._speaking = false
     const h = this.handlers
     this.handlers = null
@@ -109,13 +107,12 @@ export class RemoteSpeaker implements SpeechEngine {
   prime() {
     const a = this.el()
     if (a.src) return
-    a.muted = true
-    a.src =
-      'data:audio/mpeg;base64,SUQzBAAAAAAAI1RTU0UAAAAPAAADTGF2ZjU4LjI5LjEwMAAAAAAAAAAAAAAA//tAwAAAAAAAAAAAAAAAAAAAAAAASW5mbwAAAA8AAAACAAABhgC7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u///////////////////////////////////////8AAAAATGF2YzU4LjU0AAAAAAAAAAAAAAAAJAAAAAAAAAAAAYaMDsUuAAAAAAAAAAAAAAAAAAAA//sQxAADwAABpAAAACAAADSAAAAETEFNRTMuMTAwVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV//sQxCmDwAABpAAAACAAADSAAAAEVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV'
-    a.play().catch(() => {
+    // Start a valid silent clip inside the tap gesture on the same element as speech.
+    const url = silentWavUrl(0.1)
+    a.src = url
+    void a.play().catch(() => {
       /* 解锁失败不影响后续尝试 */
-    })
-    a.muted = false
+    }).finally(() => URL.revokeObjectURL(url))
   }
 
   /** defaultPlaybackRate 一起设，否则换 src 后语速会被重置回 1 */
@@ -142,12 +139,14 @@ export class RemoteSpeaker implements SpeechEngine {
     this.volume = Math.min(Math.max(prefs.volume, 0), 1)
     a.muted = false
     this.applyRate()
-    void this.audioObjectUrl(this.url(text, prefs))
-      .then((src) => {
+    this.clearObjectUrl()
+    void this.fetchAudio(this.url(text, prefs))
+      .then((blob) => {
         if (token !== this.token) return
-        a.src = src
+        this.objectUrl = URL.createObjectURL(blob)
+        a.src = this.objectUrl
         this.applyRate()
-        return a.play()
+        if (!this._paused) return a.play()
       })
       .catch((err: DOMException | Error) => {
         if (token !== this.token) return
@@ -182,6 +181,7 @@ export class RemoteSpeaker implements SpeechEngine {
   resume() {
     if (!this._speaking) return
     this._paused = false
+    if (!this.objectUrl) return
     void this.audio?.play().catch(() => {
       /* 交给 error 事件处理 */
     })
