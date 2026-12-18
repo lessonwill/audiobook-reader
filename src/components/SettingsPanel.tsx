@@ -60,10 +60,10 @@ export default function SettingsPanel({ settings, onChange, onClose, onAuthChang
 
   /* 云端音色列表按需拉取；改了接口地址要重新拉 */
   useEffect(() => {
+    setVoiceError(null)
     if (settings.engine !== 'cloud') return
     let alive = true
     setLoadingVoices(true)
-    setVoiceError(null)
     fetchCloudVoices(settings.apiBase)
       .then((v) => alive && setCloudVoices(v))
       .catch((e: Error) => alive && setVoiceError(e.message))
@@ -77,9 +77,11 @@ export default function SettingsPanel({ settings, onChange, onClose, onAuthChang
   const enVoices = voicesFor('en')
   const cloudZh = (cloudVoices ?? []).filter((v) => v.lang === 'zh')
   const cloudEn = (cloudVoices ?? []).filter((v) => v.lang === 'en')
-  const isCloud = settings.engine === 'cloud'
+  const isCloud = settings.engine !== 'browser'
+  const isOpenAI = settings.engine === 'openai'
 
   const preview = () => {
+    setVoiceError(null)
     const s = isCloud ? cloudSpeaker : browserSpeaker
     s.prime()
     s.speak(SAMPLE, settings, {
@@ -109,7 +111,7 @@ export default function SettingsPanel({ settings, onChange, onClose, onAuthChang
           <h3 className="set-group">朗读引擎</h3>
 
           <Row label="音色来源">
-            <div className="seg">
+            <div className="seg engine-options">
               <button
                 className={!isCloud ? 'on' : ''}
                 onClick={() => onChange({ engine: 'browser' })}
@@ -117,35 +119,47 @@ export default function SettingsPanel({ settings, onChange, onClose, onAuthChang
                 系统自带
               </button>
               <button
-                className={isCloud ? 'on' : ''}
+                className={isCloud && !isOpenAI ? 'on' : ''}
                 onClick={() => onChange({ engine: 'cloud' })}
               >
                 云端神经音色
+              </button>
+              <button
+                className={isOpenAI ? 'on' : ''}
+                onClick={() => onChange({ engine: 'openai' })}
+              >
+                OpenAI
               </button>
             </div>
           </Row>
 
           <p className="tip compact">
-            {isCloud
+            {isOpenAI
+              ? 'AI-generated narration. Sign in to use paid OpenAI audio. Current and next sentences are sent to OpenAI.'
+              : isCloud
               ? '用微软神经音色合成，音质接近真人，所有设备效果一致；需要联网，音频会缓存复用。'
               : '用你设备自带的语音引擎，完全离线、零延迟，但音质取决于系统装了什么语音包。'}
           </p>
 
 
-          <Row label="混排音色">
-            <label className="switch">
-              <input
-                type="checkbox"
-                checked={settings.singleVoiceMixed}
-                onChange={(e) => onChange({ singleVoiceMixed: e.target.checked })}
-              />
-              <span />
-            </label>
-          </Row>
+          {!isOpenAI && (
+            <>
+              <Row label="混排音色">
+                <label className="switch">
+                  <input
+                    type="checkbox"
+                    checked={settings.singleVoiceMixed}
+                    onChange={(e) => onChange({ singleVoiceMixed: e.target.checked })}
+                  />
+                  <span />
+                </label>
+              </Row>
 
-          <p className="tip compact">
-            开启后，中英文夹杂的句子会统一用主音色朗读；关闭后才按语种切换中英文音色。
-          </p>
+              <p className="tip compact">
+                开启后，中英文夹杂的句子会统一用主音色朗读；关闭后才按语种切换中英文音色。
+              </p>
+            </>
+          )}
 
           {!isCloud && !ttsSupported() && (
             <div className="warn">
@@ -153,7 +167,37 @@ export default function SettingsPanel({ settings, onChange, onClose, onAuthChang
             </div>
           )}
 
-          {isCloud ? (
+          {isOpenAI ? (
+            <>
+              {voiceError && <div className="warn">{voiceError}</div>}
+              <Row label="OpenAI">
+                <div className="seg">
+                  {(['marin', 'cedar'] as const).map((voice) => (
+                    <button
+                      key={voice}
+                      className={settings.openaiVoice === voice ? 'on' : ''}
+                      onClick={() => onChange({ openaiVoice: voice })}
+                    >
+                      {voice === 'marin' ? 'Marin' : 'Cedar'}
+                    </button>
+                  ))}
+                </div>
+              </Row>
+              <Row label="Audio quality" hint={settings.openaiQuality === 'saver' ? '8 kHz · ~29 MB/h' : '24 kHz · ~173 MB/h'}>
+                <div className="seg">
+                  {(['lossless', 'saver'] as const).map((quality) => (
+                    <button
+                      key={quality}
+                      className={settings.openaiQuality === quality ? 'on' : ''}
+                      onClick={() => onChange({ openaiQuality: quality })}
+                    >
+                      {quality === 'lossless' ? 'Lossless' : 'Data saver'}
+                    </button>
+                  ))}
+                </div>
+              </Row>
+            </>
+          ) : isCloud ? (
             <>
               {voiceError && <div className="warn">{voiceError}</div>}
 

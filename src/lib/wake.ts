@@ -1,3 +1,5 @@
+import { pcmWav } from './wav'
+
 /**
  * 朗读期间的“保活”：
  * 1. Wake Lock 防止手机息屏打断 speechSynthesis；
@@ -8,28 +10,7 @@
 
 export function silentWavUrl(seconds = 1): string {
   const sampleRate = 8000
-  const channels = 1
-  const bits = 16
-  const frames = sampleRate * seconds
-  const dataSize = (frames * channels * bits) / 8
-  const buf = new ArrayBuffer(44 + dataSize)
-  const view = new DataView(buf)
-  const str = (offset: number, s: string) => {
-    for (let i = 0; i < s.length; i++) view.setUint8(offset + i, s.charCodeAt(i))
-  }
-  str(0, 'RIFF')
-  view.setUint32(4, 36 + dataSize, true)
-  str(8, 'WAVE')
-  str(12, 'fmt ')
-  view.setUint32(16, 16, true)
-  view.setUint16(20, 1, true)
-  view.setUint16(22, channels, true)
-  view.setUint32(24, sampleRate, true)
-  view.setUint32(28, (sampleRate * channels * bits) / 8, true)
-  view.setUint16(32, (channels * bits) / 8, true)
-  view.setUint16(34, bits, true)
-  str(36, 'data')
-  view.setUint32(40, dataSize, true)
+  const buf = pcmWav(sampleRate, sampleRate * seconds * 2)
   return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }))
 }
 

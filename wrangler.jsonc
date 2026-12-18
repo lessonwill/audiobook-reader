@@ -12,6 +12,7 @@
   "routes": [{ "pattern": "read.lessonwill.xyz", "custom_domain": true }],
   // 云端书库与进度。桶需先在 Cloudflare 后台建好，名字要对得上
   "r2_buckets": [{ "binding": "BUCKET", "bucket_name": "audiobook-reader" }],
+  "services": [{ "binding": "SPEECH", "service": "audiobook-reader-speech" }],
   "observability": {
     "enabled": true
   }

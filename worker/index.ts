@@ -43,6 +43,7 @@ interface Env {
   ASSETS: { fetch: (req: Request) => Promise<Response> }
   BUCKET: R2Bucket
   AUTH_SECRET: string
+  SPEECH: Fetcher
 }
 
 /** 合成后的音频按内容缓存，同一句重听、多人读同一本书都不必再合成 */
@@ -379,6 +380,18 @@ export default {
 
     if (req.method === 'OPTIONS' && url.pathname.startsWith('/api/')) {
       return new Response(null, { status: 204, headers: CORS })
+    }
+    if (url.pathname === '/api/openai/speech') {
+      if (req.method !== 'POST') return json({ error: 'POST required.' }, 405)
+      if (req.headers.get('origin') !== url.origin) return json({ error: 'Invalid origin.' }, 403)
+      const user = env.AUTH_SECRET && await currentUser(req, env)
+      if (!user) return json({ error: 'Sign in to use OpenAI narration.' }, 401)
+      // Send only the speech payload and account identifier, never the session cookie.
+      return env.SPEECH.fetch('https://speech.internal/synthesize', {
+        method: 'POST',
+        headers: { 'Content-Type': req.headers.get('content-type') ?? '', 'X-Reader-User': user },
+        body: req.body,
+      })
     }
     if (url.pathname === '/api/tts') {
       if (req.method !== 'GET') return bad('只支持 GET', 405)

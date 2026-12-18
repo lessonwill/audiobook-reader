@@ -65,6 +65,7 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
   const browserSpeaker = useMemo(() => new Speaker(), [])
   const cloudSpeaker = useMemo(() => new RemoteSpeaker(), [])
   const speakerRef = useRef<SpeechEngine>(browserSpeaker)
+  const engineRef = useRef<Settings['engine']>('browser')
   const wake = useMemo(() => new WakeKeeper(), [])
 
   const sentences = useMemo(
@@ -178,10 +179,6 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
       setStatusBoth('playing')
       void wake.start(settingsRef.current.engine === 'browser')
 
-      // 云端引擎提前把下一句拉进浏览器缓存，换句时才不会卡顿
-      const ahead = list[i + 1]
-      if (ahead) speakerRef.current.prefetch?.(ahead, settingsRef.current)
-
       speakerRef.current.speak(list[i], settingsRef.current, {
         onDone: () => {
           if (statusRef.current !== 'playing') return
@@ -197,6 +194,10 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
           finishBook()
         },
       })
+
+      // 云端引擎提前把下一句拉进浏览器缓存，换句时才不会卡顿
+      const ahead = list[i + 1]
+      if (ahead) speakerRef.current.prefetch?.(ahead, settingsRef.current)
     },
     [wake, onChapterFinished, finishBook, setStatusBoth],
   )
@@ -314,8 +315,9 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
 
   /* 切换朗读引擎：停掉旧引擎，正在播放的话用新引擎接着念这一句 */
   useEffect(() => {
-    const next = settings.engine === 'cloud' ? cloudSpeaker : browserSpeaker
-    if (speakerRef.current === next) return
+    const next = settings.engine === 'browser' ? browserSpeaker : cloudSpeaker
+    if (engineRef.current === settings.engine) return
+    engineRef.current = settings.engine
     const wasPlaying = statusRef.current === 'playing'
     speakerRef.current.stop()
     speakerRef.current = next

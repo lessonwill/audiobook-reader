@@ -1,0 +1,10 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "audiobook-reader-speech",
+  "main": "worker/openai.ts",
+  "compatibility_date": "2026-08-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "placement": { "region": "aws:us-west-1" },
+  "observability": { "enabled": true }
+}

@@ -81,10 +81,12 @@ export interface Bookmark {
 export type Theme = 'light' | 'sepia' | 'dark'
 
 /** browser = 系统自带音色（离线可用）；cloud = 自家 Worker 转发的微软神经音色 */
-export type TtsEngine = 'browser' | 'cloud'
+export type TtsEngine = 'browser' | 'cloud' | 'openai'
 
 export interface Settings {
   engine: TtsEngine
+  openaiVoice: 'marin' | 'cedar'
+  openaiQuality: 'lossless' | 'saver'
   /** 云端音色（微软 ShortName），空 = 用默认 */
   cloudZhVoice: string
   cloudEnVoice: string
@@ -112,6 +114,8 @@ export interface Settings {
 
 export const DEFAULT_SETTINGS: Settings = {
   engine: 'browser',
+  openaiVoice: 'marin',
+  openaiQuality: 'lossless',
   cloudZhVoice: 'zh-CN-XiaoxiaoNeural',
   cloudEnVoice: 'en-US-AriaNeural',
   singleVoiceMixed: true,
