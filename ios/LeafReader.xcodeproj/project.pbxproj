@@ -1,0 +1,199 @@
+// !$*UTF8*$!
+{
+    archiveVersion = 1;
+    classes = {};
+    objectVersion = 56;
+    objects = {
+        B0000000000000000000000A = {
+            isa = PBXFileReference;
+            path = Books.swift;
+            lastKnownFileType = sourcecode.swift;
+            sourceTree = "<group>";
+        };
+        B00000000000000000000014 = {
+            isa = PBXBuildFile;
+            fileRef = B0000000000000000000000A;
+        };
+        B0000000000000000000000B = {
+            isa = PBXFileReference;
+            path = Cloud.swift;
+            lastKnownFileType = sourcecode.swift;
+            sourceTree = "<group>";
+        };
+        B00000000000000000000015 = {
+            isa = PBXBuildFile;
+            fileRef = B0000000000000000000000B;
+        };
+        B0000000000000000000000C = {
+            isa = PBXFileReference;
+            path = Playback.swift;
+            lastKnownFileType = sourcecode.swift;
+            sourceTree = "<group>";
+        };
+        B00000000000000000000016 = {
+            isa = PBXBuildFile;
+            fileRef = B0000000000000000000000C;
+        };
+        B0000000000000000000000D = {
+            isa = PBXFileReference;
+            path = LeafReader.swift;
+            lastKnownFileType = sourcecode.swift;
+            sourceTree = "<group>";
+        };
+        B00000000000000000000017 = {
+            isa = PBXBuildFile;
+            fileRef = B0000000000000000000000D;
+        };
+        B0000000000000000000000E = {
+            isa = PBXFileReference;
+            path = Assets.xcassets;
+            lastKnownFileType = folder.assetcatalog;
+            sourceTree = "<group>";
+        };
+        B00000000000000000000018 = {
+            isa = PBXBuildFile;
+            fileRef = B0000000000000000000000E;
+        };
+        B0000000000000000000000F = {
+            isa = PBXFileReference;
+            path = Info.plist;
+            lastKnownFileType = text.plist.xml;
+            sourceTree = "<group>";
+        };
+        B00000000000000000000001 = {
+            isa = PBXProject;
+            attributes = { BuildIndependentTargetsInParallel = YES; TargetAttributes = { B00000000000000000000002 = { SystemCapabilities = { com.apple.BackgroundModes = { enabled = 1; }; }; }; }; };
+            buildConfigurationList = B00000000000000000000028;
+            compatibilityVersion = "Xcode 14.0";
+            developmentRegion = en;
+            knownRegions = (en,Base,);
+            mainGroup = B00000000000000000000003;
+            productRefGroup = B00000000000000000000004;
+            projectDirPath = "";
+            projectRoot = "";
+            targets = (B00000000000000000000002,);
+        };
+        B00000000000000000000002 = {
+            isa = PBXNativeTarget;
+            name = LeafReader;
+            productName = LeafReader;
+            productReference = B00000000000000000000006;
+            productType = "com.apple.product-type.application";
+            buildConfigurationList = B00000000000000000000029;
+            buildPhases = (B0000000000000000000001E,B0000000000000000000001F,B00000000000000000000020,);
+            buildRules = ();
+            dependencies = ();
+        };
+        B00000000000000000000003 = {
+            isa = PBXGroup;
+            children = (B00000000000000000000005,B00000000000000000000004,);
+            sourceTree = "<group>";
+        };
+        B00000000000000000000004 = {
+            isa = PBXGroup;
+            children = (B00000000000000000000006,);
+            name = Products;
+            sourceTree = "<group>";
+        };
+        B00000000000000000000005 = {
+            isa = PBXGroup;
+            children = (B0000000000000000000000A,B0000000000000000000000B,B0000000000000000000000C,B0000000000000000000000D,B0000000000000000000000E,B0000000000000000000000F,);
+            path = Reader;
+            sourceTree = "<group>";
+        };
+        B00000000000000000000006 = {
+            isa = PBXFileReference;
+            explicitFileType = wrapper.application;
+            includeInIndex = 0;
+            path = LeafReader.app;
+            sourceTree = BUILT_PRODUCTS_DIR;
+        };
+        B0000000000000000000001E = {
+            isa = PBXSourcesBuildPhase;
+            buildActionMask = 2147483647;
+            files = (B00000000000000000000014,B00000000000000000000015,B00000000000000000000016,B00000000000000000000017,);
+            runOnlyForDeploymentPostprocessing = 0;
+        };
+        B0000000000000000000001F = {
+            isa = PBXFrameworksBuildPhase;
+            buildActionMask = 2147483647;
+            files = ();
+            runOnlyForDeploymentPostprocessing = 0;
+        };
+        B00000000000000000000020 = {
+            isa = PBXResourcesBuildPhase;
+            buildActionMask = 2147483647;
+            files = (B00000000000000000000018,);
+            runOnlyForDeploymentPostprocessing = 0;
+        };
+        B00000000000000000000028 = {
+            isa = XCConfigurationList;
+            buildConfigurations = (B00000000000000000000032,B00000000000000000000033,);
+            defaultConfigurationIsVisible = 0;
+            defaultConfigurationName = Release;
+        };
+        B00000000000000000000032 = {
+            isa = XCBuildConfiguration;
+            name = Debug;
+            buildSettings = {
+                SDKROOT = iphoneos;
+                IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+                CLANG_ENABLE_MODULES = YES;
+                SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+                DEBUG_INFORMATION_FORMAT = dwarf;
+            };
+        };
+        B00000000000000000000033 = {
+            isa = XCBuildConfiguration;
+            name = Release;
+            buildSettings = {
+                SDKROOT = iphoneos;
+                IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+                CLANG_ENABLE_MODULES = YES;
+                SWIFT_OPTIMIZATION_LEVEL = "-O";
+                DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+            };
+        };
+        B00000000000000000000029 = {
+            isa = XCConfigurationList;
+            buildConfigurations = (B00000000000000000000034,B00000000000000000000035,);
+            defaultConfigurationIsVisible = 0;
+            defaultConfigurationName = Release;
+        };
+        B00000000000000000000034 = {
+            isa = XCBuildConfiguration;
+            name = Debug;
+            buildSettings = {
+                PRODUCT_BUNDLE_IDENTIFIER = xyz.lessonwill.LeafReader;
+                PRODUCT_NAME = "$(TARGET_NAME)";
+                SWIFT_VERSION = 5.0;
+                CODE_SIGN_STYLE = Automatic;
+                INFOPLIST_FILE = Reader/Info.plist;
+                TARGETED_DEVICE_FAMILY = "1,2";
+                ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+                ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+                CURRENT_PROJECT_VERSION = 1;
+                MARKETING_VERSION = 1.0;
+                SUPPORTS_MACCATALYST = NO;
+            };
+        };
+        B00000000000000000000035 = {
+            isa = XCBuildConfiguration;
+            name = Release;
+            buildSettings = {
+                PRODUCT_BUNDLE_IDENTIFIER = xyz.lessonwill.LeafReader;
+                PRODUCT_NAME = "$(TARGET_NAME)";
+                SWIFT_VERSION = 5.0;
+                CODE_SIGN_STYLE = Automatic;
+                INFOPLIST_FILE = Reader/Info.plist;
+                TARGETED_DEVICE_FAMILY = "1,2";
+                ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+                ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+                CURRENT_PROJECT_VERSION = 1;
+                MARKETING_VERSION = 1.0;
+                SUPPORTS_MACCATALYST = NO;
+            };
+        };
+    };
+    rootObject = B00000000000000000000001;
+}
