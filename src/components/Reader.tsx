@@ -232,6 +232,8 @@ export default function Reader({
         {settings.engine === 'cloud' && player.chapter && !player.loading && (
           <ChapterCache
             key={`${book.id}:${player.chapterIndex}:${audioKey}`}
+            setTrack={player.setChapterTrack}
+            playTrack={() => { setSidebar(false); player.playChapter() }}
             chapter={player.chapter}
             settings={settings}
           />
@@ -330,7 +332,7 @@ export default function Reader({
 
       <PlayerBar
         status={player.status}
-        chapterTitle={chapterTitle}
+        chapterTitle={player.fullChapter ? `🔒 ${chapterTitle}` : chapterTitle}
         sentenceIndex={player.sentenceIndex}
         sentenceTotal={player.sentences.length}
         percent={player.percent}

@@ -1,14 +1,9 @@
 import { fetchNarration } from './chapterAudio'
 import { readOffsets, speechUrl } from './narration'
-import { monoWav } from './wav'
+import { decodeClip, type Clip } from './audioClip'
 import { silentWavUrl } from './wake'
 import { sanitizeForSpeech } from './segment'
 import type { SpeechEngine, SpeakHandlers, VoicePrefs } from './tts'
-
-interface Clip {
-  blob: Blob
-  offsets: number[] // Seconds on the trimmed audio timeline.
-}
 
 /**
  * 云端朗读引擎：句子交给自家 Worker 用微软神经音色合成，返回 MP3 播放。
@@ -26,6 +21,8 @@ export class RemoteSpeaker implements SpeechEngine {
   private handlers: SpeakHandlers | null = null
   private clips = new Map<string, Promise<Clip | null>>()
   private cueTimer?: number
+  private releaseTrack?: () => void
+  private activeTrack?: Clip
   private decoder?: OfflineAudioContext
   private rate = 1
   private volume = 1
@@ -59,6 +56,9 @@ export class RemoteSpeaker implements SpeechEngine {
   }
 
   private clearCues() {
+    this.releaseTrack?.()
+    this.releaseTrack = undefined
+    this.activeTrack = undefined
     window.clearInterval(this.cueTimer)
     this.cueTimer = undefined
   }
@@ -97,56 +97,12 @@ export class RemoteSpeaker implements SpeechEngine {
     }
     const source = await res.blob()
     try {
-      return await this.shortenSilence(source, offsets)
+      this.decoder ??= new OfflineAudioContext(1, 1, 24000)
+      return await decodeClip(this.decoder, source, offsets)
     } catch {
       // Native playback may support a format that Web Audio cannot decode.
       return count === 1 ? { blob: source, offsets } : null
     }
-  }
-
-  private async shortenSilence(source: Blob, offsets: number[]): Promise<Clip | null> {
-    this.decoder ??= new OfflineAudioContext(1, 1, 24000)
-    const audio = await this.decoder.decodeAudioData(await source.arrayBuffer())
-    const fallback = offsets.length === 1 ? { blob: source, offsets } : null
-    if (audio.numberOfChannels !== 1) return fallback
-    const samples = audio.getChannelData(0)
-    const rate = audio.sampleRate
-    const threshold = 0.001
-    let start = 0
-    let end = samples.length
-    while (start < end && Math.abs(samples[start]) < threshold) start++
-    while (end > start && Math.abs(samples[end - 1]) < threshold) end--
-    if (end === start) return fallback
-    start = Math.max(0, start - Math.round(rate * 0.05))
-    end = Math.min(samples.length, end + Math.round(rate * 0.10))
-
-    // Only trim quiet samples immediately before a known sentence boundary.
-    // Leave 130 ms of trailing room plus the next word's own lead-in.
-    const times = [0]
-    let removed = 0
-    let previous = start
-    for (const offset of offsets.slice(1)) {
-      const cue = Math.round(offset * rate / 1000)
-      if (cue <= previous || cue >= end) return null
-      let quiet = cue
-      while (quiet > previous && Math.abs(samples[quiet - 1]) < threshold) quiet--
-      if (quiet === previous) return null
-      const cut = Math.min(cue, quiet + Math.round(rate * 0.13))
-      samples.copyWithin(previous - removed, previous, cut)
-      removed += cue - cut
-      times.push((cue - removed - start) / rate)
-      previous = cue
-    }
-    samples.copyWithin(previous - removed, previous, end)
-    end -= removed
-    if (start === 0 && end === samples.length) return { blob: source, offsets: times }
-    const wav = monoWav(rate, end - start)
-    const view = new DataView(wav, 44)
-    for (let i = start; i < end; i++) {
-      const value = Math.round(samples[i] * 32768)
-      view.setInt16((i - start) * 2, Math.max(-32768, Math.min(32767, value)), true)
-    }
-    return { blob: new Blob([wav], { type: 'audio/wav' }), offsets: times }
   }
 
   private clip(lines: string[], prefs: VoicePrefs): Promise<Clip | null> {
@@ -199,6 +155,91 @@ export class RemoteSpeaker implements SpeechEngine {
     a.defaultPlaybackRate = this.rate
     a.playbackRate = this.rate
     a.volume = this.volume
+  }
+
+  // A single native media resource owns playback. JS only observes position;
+  // no timers, network requests or source changes are needed between passages.
+  playChapter(track: Clip, first: number, prefs: VoicePrefs, title: string, book: string,
+    onIndex: (index: number) => void, onPause: (paused: boolean) => void, handlers: SpeakHandlers) {
+    const a = this.el()
+    this.rate = Math.min(Math.max(prefs.rate, 0.5), 4)
+    this.volume = Math.min(Math.max(prefs.volume, 0), 1)
+    if (this.activeTrack === track && this.objectUrl) {
+      a.currentTime = track.offsets[first]
+      this.applyRate()
+      this.resume()
+      return
+    }
+
+    this.stop()
+    const token = this.token
+    this.activeTrack = track
+    this._speaking = true
+    this.handlers = handlers
+    const session = (navigator as Navigator & { audioSession?: { type: string } }).audioSession
+    const prior = session?.type
+    try {
+      if (session) session.type = 'playback'
+      if (navigator.mediaSession && typeof MediaMetadata !== 'undefined') {
+        navigator.mediaSession.metadata = new MediaMetadata({ title, artist: book })
+      }
+    } catch { /* Native controls remain available without optional APIs. */ }
+
+    const update = () => {
+      if (a.currentSrc !== this.objectUrl || a.seeking || a.readyState < 1) return
+      // Browsers can round a seek target down to the previous sample.
+      const time = a.currentTime + 0.001
+      let lo = 0
+      let hi = track.offsets.length
+      while (lo + 1 < hi) {
+        const mid = (lo + hi) >>> 1
+        if (track.offsets[mid] <= time) lo = mid
+        else hi = mid
+      }
+      onIndex(lo)
+    }
+    const sync = () => {
+      if (a.currentSrc !== this.objectUrl || a.ended) return
+      this._paused = a.paused
+      onPause(a.paused)
+      update()
+    }
+    a.addEventListener('play', sync)
+    a.addEventListener('playing', sync)
+    a.addEventListener('pause', sync)
+    a.addEventListener('seeked', update)
+    a.addEventListener('timeupdate', update)
+    document.addEventListener('visibilitychange', update)
+    this.releaseTrack = () => {
+      a.removeEventListener('play', sync)
+      a.removeEventListener('playing', sync)
+      a.removeEventListener('pause', sync)
+      a.removeEventListener('seeked', update)
+      a.removeEventListener('timeupdate', update)
+      document.removeEventListener('visibilitychange', update)
+      delete a.dataset.chapterTrack
+      try {
+        if (session && prior) session.type = prior
+        if (navigator.mediaSession) navigator.mediaSession.metadata = null
+      } catch { /* Optional media APIs. */ }
+    }
+    a.dataset.chapterTrack = 'true'
+    a.muted = false
+    this.objectUrl = URL.createObjectURL(track.blob)
+    a.src = this.objectUrl
+    if (first) a.currentTime = track.offsets[first]
+    this.applyRate()
+    void a.play().catch((err: Error) => {
+      if (this.token !== token || this._paused || !this.activeTrack) return
+      handlers.onError?.(err.message)
+    })
+  }
+
+  updateChapterRate(rate: number) {
+    if (!this.activeTrack) return false
+    this.rate = rate
+    this.applyRate()
+    return true
   }
 
   speak(text: string, prefs: VoicePrefs, handlers: SpeakHandlers) {
