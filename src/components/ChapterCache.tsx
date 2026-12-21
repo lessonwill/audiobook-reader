@@ -1,3 +1,4 @@
+import type { Clip } from '../lib/audioClip'
 import { useEffect, useState } from 'react'
 import { prepareChapter } from '../lib/chapterAudio'
 import type { Chapter, Settings } from '../lib/types'
@@ -15,7 +16,16 @@ function autoEnabled(endpoint: string) {
 
 type Status = 'idle' | 'running' | 'stopped' | 'ready' | 'failed'
 
-export default function ChapterCache({ chapter, settings }: { chapter: Chapter; settings: Settings }) {
+interface Props {
+  chapter: Chapter
+  settings: Settings
+  setTrack: (clip: Clip | null) => void
+  playTrack: () => void
+}
+
+export default function ChapterCache({ chapter, settings, setTrack, playTrack }: Props) {
+  const [continuous, setContinuous] = useState(false)
+  useEffect(() => () => setTrack(null), [setTrack, chapter])
   const [auto, setAuto] = useState(() => autoEnabled(settings.apiBase))
   const [status, setStatus] = useState<Status>(auto ? 'running' : 'idle')
   const [progress, setProgress] = useState({ done: 0, total: 0 })
@@ -31,7 +41,12 @@ export default function ChapterCache({ chapter, settings }: { chapter: Chapter; 
       prepareChapter(chapter, settings, signal, (done, total) => {
         if (!signal.aborted) setProgress({ done, total })
       }).then(
-        () => { if (!signal.aborted) setStatus('ready') },
+        track => {
+          if (signal.aborted) return
+          setTrack(track)
+          setContinuous(!!track)
+          setStatus('ready')
+        },
         () => { if (!signal.aborted) setStatus('failed') },
       )
     }, 300)
@@ -39,7 +54,7 @@ export default function ChapterCache({ chapter, settings }: { chapter: Chapter; 
       window.clearTimeout(timer)
       controller.abort()
     }
-  }, [running, chapter])
+  }, [running, chapter, setTrack])
 
   function toggle(next: boolean) {
     setAuto(next)
@@ -67,13 +82,18 @@ export default function ChapterCache({ chapter, settings }: { chapter: Chapter; 
           {status === 'stopped' && 'Stopped'}
           {(running || status === 'stopped') && ` ${progress.done} / ${progress.total} lines`}
         </span>
+        {status === 'ready' && continuous && (
+          <button className="btn ghost tiny-btn" onClick={playTrack}>Play full chapter</button>
+        )}
         {status !== 'ready' && (
           <button className="btn ghost tiny-btn" onClick={() => setStatus(running ? 'stopped' : 'running')}>
             {running ? 'Stop' : status === 'failed' ? 'Retry' : 'Cache chapter'}
           </button>
         )}
       </div>
-      <small>Sends the open chapter for cloud narration. Keep this page active. Cache limit: 64 MiB.</small>
+      <small>{status === 'ready'
+        ? continuous ? 'Start full chapter playback before locking the screen.' : 'Only passage playback is available.'
+        : 'Cache this chapter for lock screen playback. Keep the page open while preparing. Cloud audio uses data.'}</small>
     </section>
   )
 }

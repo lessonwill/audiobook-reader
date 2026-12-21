@@ -1,5 +1,7 @@
+import { decodeClip, type Clip as AudioClip } from './audioClip'
+import { wavHeader } from './wav'
 import { sha256Hex } from './hash'
-import { createChapterRequests, readOffsets, speechUrl } from './narration'
+import { planChapter, canGroup, readOffsets, speechUrl } from './narration'
 import type { Chapter, Settings } from './types'
 
 const CACHE_NAME = 'reader-speech-v1'
@@ -129,12 +131,13 @@ export async function prepareChapter(
   signal: AbortSignal,
   progress: (done: number, total: number) => void,
 ) {
-  const groups = createChapterRequests(chapter, settings)
-  const total = groups.reduce((sum, lines) => sum + lines.length, 0)
+  const groups = planChapter(chapter, canGroup(settings)).filter(p => p.sentences[0])
+  const total = groups.reduce((sum, p) => sum + p.sentences.length, 0)
+  const track = new ChapterTrack(settings.sentenceGap)
   let done = 0
   progress(done, total)
 
-  async function prepare(lines: string[]): Promise<void> {
+  async function prepare(lines: string[], start: number): Promise<void> {
     // Only one speculative download at a time. Playback and its immediate
     // lookahead always get the next available network slot.
     while (!signal.aborted && [...pending.values()].some(t => t.foreground)) {
@@ -143,17 +146,71 @@ export async function prepareChapter(
     if (signal.aborted) return
     const { response, stored } = await request(speechUrl(lines, settings), signal)
     if (signal.aborted) return
-    if ((response.status === 409 || response.status === 400) && lines.length > 1) {
-      for (const line of lines) await prepare([line])
+    const missingTiming = response.status === 409 || response.status === 400
+    if (!missingTiming && (!response.ok || !stored)) throw new Error('Unable to cache chapter')
+    const ready = response.ok && await track.append(response, lines.length, start)
+    if (!ready) {
+      if (lines.length === 1) throw new Error('Unable to cache sentence')
+      for (const [i, line] of lines.entries()) await prepare([line], start + i)
       return
     }
-    if (!response.ok || !stored) throw new Error('Unable to cache chapter')
     done += lines.length
     progress(done, total)
   }
 
-  for (const lines of groups) {
-    if (signal.aborted) break
-    await prepare(lines)
+  for (const group of groups) {
+    if (signal.aborted) return null
+    await prepare(group.sentences, group.start)
+  }
+  return signal.aborted ? null : track.finish()
+}
+
+// Decode one passage at a time. Compose Blob slices instead of allocating a
+// second chapter-sized buffer. Only the original MP3s enter persistent storage.
+class ChapterTrack {
+  private decoder?: OfflineAudioContext
+  private parts: Blob[] = []
+  private offsets: number[] = []
+  private frames = 0
+  private failed = false
+  private gap: Blob
+
+  constructor(gapMs: number) {
+    this.gap = new Blob([new ArrayBuffer(Math.round(gapMs * 24) * 2)])
+  }
+
+  async append(response: Response, count: number, start: number) {
+    if (this.failed) return true
+    try {
+      this.decoder ??= new OfflineAudioContext(1, 1, 24000)
+      const offsets = readOffsets(response, count)
+      if (!offsets) throw new Error('Missing sentence timings')
+      const clip = await decodeClip(this.decoder, await response.clone().blob(), offsets, true)
+      if (!clip) {
+        if (count > 1) return false
+        throw new Error('Empty clip')
+      }
+      if (this.frames && this.gap.size) {
+        this.parts.push(this.gap)
+        this.frames += this.gap.size / 2
+      }
+      const base = this.frames / 24000
+      while (this.offsets.length < start) this.offsets.push(base)
+      for (const time of clip.offsets) this.offsets.push(base + time)
+      const pcm = clip.blob.slice(44)
+      this.parts.push(pcm)
+      this.frames += pcm.size / 2
+    } catch {
+      // A decoder failure must leave the existing passage cache usable.
+      this.failed = true
+      this.parts = []
+    }
+    return true
+  }
+
+  finish(): AudioClip | null {
+    if (this.failed || !this.frames || this.frames * 2 > 0xffffffff - 36) return null
+    const blob = new Blob([wavHeader(24000, this.frames), ...this.parts], { type: 'audio/wav' })
+    return { blob, offsets: this.offsets }
   }
 }

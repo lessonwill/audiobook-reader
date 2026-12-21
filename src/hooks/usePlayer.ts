@@ -1,3 +1,4 @@
+import type { Clip } from '../lib/audioClip'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { getBook, getChapter, getProgress, putProgress, replaceBookParsed, touchBook } from '../lib/db'
 import { EpubImageLoader } from '../lib/epub'
@@ -30,6 +31,9 @@ export interface Player {
 
   images: EpubImageLoader | null
 
+  fullChapter: boolean
+  setChapterTrack: (clip: Clip | null) => void
+  playChapter: () => void
   play: () => void
   pause: () => void
   toggle: () => void
@@ -65,6 +69,12 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
   // 两个引擎都常驻，切换时只换用哪一个，避免来回构造丢掉 iOS 的播放解锁
   const browserSpeaker = useMemo(() => new Speaker(), [])
   const cloudSpeaker = useMemo(() => new RemoteSpeaker(), [])
+  const [fullChapter, setFullChapter] = useState(false)
+  const trackRef = useRef<Clip | null>(null)
+  const setChapterTrack = useCallback((clip: Clip | null) => {
+    trackRef.current = clip
+    if (!clip) setFullChapter(false)
+  }, [])
   const speakerRef = useRef<SpeechEngine>(browserSpeaker)
   const wake = useMemo(() => new WakeKeeper(), [])
 
@@ -116,6 +126,7 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
   const loadChapter = useCallback(
     async (index: number, startSentence = 0, autoplay = false) => {
       const clamped = Math.max(0, Math.min(index, localChapterCount - 1))
+      setChapterTrack(null)
       setLoading(true)
       const c = await getChapter(book.id, clamped)
       setLoading(false)
@@ -139,7 +150,7 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
       setSentenceIndex(si)
       if (autoplay) startRef.current(si)
     },
-    [book.id, localChapterCount],
+    [book.id, localChapterCount, setChapterTrack],
   )
   loadRef.current = loadChapter
 
@@ -154,6 +165,7 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
 
   const onChapterFinished = useCallback(() => {
     const next = chapterIndexRef.current + 1
+    setFullChapter(false)
     if (sleepModeRef.current === 'chapter') {
       setSleepMode('off')
       finishBook()
@@ -183,6 +195,34 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
       sentenceIndexRef.current = i
       setSentenceIndex(i)
       setStatusBoth('playing')
+      const track = trackRef.current
+      if (track && speakerRef.current === cloudSpeaker) {
+        setError(null)
+        void wake.stop()
+        cloudSpeaker.playChapter(track, i, prefs, titles[chapterIndexRef.current], book.title,
+          index => {
+            sentenceIndexRef.current = index
+            setSentenceIndex(index)
+          },
+          paused => {
+            setFullChapter(true)
+            setStatusBoth(paused ? 'paused' : 'playing')
+          },
+          {
+            onDone: () => {
+              const last = track.offsets.length - 1
+              sentenceIndexRef.current = last
+              setSentenceIndex(last)
+              onChapterFinished()
+            },
+            onError: message => {
+              setChapterTrack(null)
+              setError(message)
+              finishBook()
+            },
+          })
+        return
+      }
       void wake.start(settingsRef.current.engine === 'browser')
 
       const handlers: SpeakHandlers = {
@@ -224,7 +264,7 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
         next += ahead.sentences.length
       }
     },
-    [wake, onChapterFinished, finishBook, setStatusBoth, cloudSpeaker],
+    [wake, onChapterFinished, finishBook, setStatusBoth, cloudSpeaker, titles, book.title, setChapterTrack],
   )
   startRef.current = startSentence
 
@@ -238,11 +278,11 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
       )
       return
     }
-    speakerRef.current.prime()
+    if (!trackRef.current) speakerRef.current.prime()
     if (statusRef.current === 'paused' && speakerRef.current.paused) {
       speakerRef.current.resume()
       setStatusBoth('playing')
-      void wake.start(settingsRef.current.engine === 'browser')
+      if (!trackRef.current) void wake.start(settingsRef.current.engine === 'browser')
       return
     }
     startSentence(sentenceIndexRef.current)
@@ -269,6 +309,7 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
       const i = Math.max(0, Math.min(index, Math.max(list.length - 1, 0)))
       clearGap()
       speakerRef.current.stop()
+      setFullChapter(false)
       sentenceIndexRef.current = i
       setSentenceIndex(i)
       if (statusRef.current === 'playing') setStatusBoth('paused')
@@ -335,8 +376,9 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
 
   /** 语速/音色改变后，让当前这句立刻用新设置重念 */
   const restartSentence = useCallback(() => {
+    if (trackRef.current && cloudSpeaker.updateChapterRate(settingsRef.current.rate)) return
     if (statusRef.current === 'playing') startSentence(sentenceIndexRef.current)
-  }, [startSentence])
+  }, [startSentence, cloudSpeaker])
 
   /* 切换朗读引擎：停掉旧引擎，正在播放的话用新引擎接着念这一句 */
   useEffect(() => {
@@ -463,6 +505,9 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
     status,
     percent,
     images,
+    fullChapter,
+    setChapterTrack,
+    playChapter: () => startSentence(sentenceIndexRef.current),
     play,
     pause,
     toggle,
