@@ -1,0 +1,51 @@
+name: iOS
+on:
+  pull_request:
+    paths:
+      - 'ios/**'
+      - '.github/workflows/ios.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@main
+        with:
+          persist-credentials: false
+      - name: Build for iPhone and Simulator
+        run: |
+          set -euo pipefail
+          for target in iOS 'iOS Simulator'; do
+            xcodebuild -project ios/LeafReader.xcodeproj -scheme LeafReader -configuration Release \
+              -destination "generic/platform=$target" -derivedDataPath DerivedData \
+              CODE_SIGNING_ALLOWED=NO build
+          done
+      - name: Package unsigned device and simulator builds
+        run: |
+          set -euo pipefail
+          ditto -c -k --keepParent DerivedData/Build/Products/Release-iphoneos/LeafReader.app LeafReader-Device-Unsigned.zip
+          ditto -c -k --keepParent DerivedData/Build/Products/Release-iphonesimulator/LeafReader.app LeafReader-Simulator.zip
+      - uses: actions/upload-artifact@main
+        with:
+          name: LeafReader-Builds
+          path: LeafReader-*.zip
+      - name: Launch in Simulator
+        run: |
+          set -euo pipefail
+          app=DerivedData/Build/Products/Release-iphonesimulator/LeafReader.app
+          phone=$(xcrun simctl list devices available -j | python3 -c 'import sys,json; print(next(d["udid"] for k,devices in json.load(sys.stdin)["devices"].items() if "iOS" in k for d in devices if d["name"].startswith("iPhone")))')
+          xcrun simctl bootstatus "$phone" -b
+          xcrun simctl install "$phone" "$app"
+          xcrun simctl launch "$phone" xyz.lessonwill.LeafReader
+          sleep 6
+          xcrun simctl io "$phone" screenshot Library.png
+          xcrun simctl terminate "$phone" xyz.lessonwill.LeafReader
+      - uses: actions/upload-artifact@main
+        with:
+          name: LeafReader-Preview
+          path: Library.png
