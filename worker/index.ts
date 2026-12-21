@@ -35,6 +35,7 @@ import {
   voiceListUrl,
   WSS_HEADERS,
   type BinaryData,
+  type Boundary,
   type Socket,
   type SynthRun,
 } from './edge-tts'
@@ -97,6 +98,42 @@ async function connect(): Promise<Socket> {
 
 /* ----------------------------------------------------------------- /api/tts */
 
+// Ignore punctuation that the service may omit, but never guess where a
+// sentence starts if a word straddles a split or the spoken text diverges.
+const spoken = (text: string) => text.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '')
+
+function sentenceOffsets(text: string, sizes: number[], marks: Boundary[]): number[] | null {
+  let cursor = 0
+  const sentences = sizes.map((size) => {
+    const part = text.slice(cursor, cursor + size)
+    cursor += size
+    return spoken(part)
+  })
+  if (sentences.some((s) => !s)) return null
+
+  for (const type of ['WordBoundary', 'SentenceBoundary']) {
+    const starts = new Map<number, number>()
+    let transcript = ''
+    for (const mark of marks) {
+      if (mark.type !== type) continue
+      const word = spoken(mark.text)
+      if (!word) continue
+      starts.set(transcript.length, mark.startMs)
+      transcript += word
+    }
+    if (transcript !== sentences.join('')) continue
+
+    let pos = 0
+    const offsets = sentences.map((sentence) => {
+      const start = starts.get(pos)
+      pos += sentence.length
+      return start ?? -1
+    })
+    if (offsets.every((n, i) => i ? n > offsets[i - 1] : n >= 0)) return offsets
+  }
+  return null
+}
+
 async function handleTts(req: Request, ctx: ExecutionContext): Promise<Response> {
   const url = new URL(req.url)
   const text = sanitizeForSpeech(url.searchParams.get('text') ?? '')
@@ -107,11 +144,18 @@ async function handleTts(req: Request, ctx: ExecutionContext): Promise<Response>
   if (text.length > MAX_TEXT) return bad(`文本过长（上限 ${MAX_TEXT} 字）`)
   if (!ALLOWED_VOICE.test(zh) || !ALLOWED_VOICE.test(en)) return bad('音色名不合法')
 
+  const lengths = url.searchParams.get('lengths')
+  const sizes = lengths?.split(',').map(Number)
+  if (lengths !== null && (
+    !/^[1-9]\d{0,2}(?:,[1-9]\d{0,2}){1,15}$/.test(lengths) ||
+    text.length > 300 || sizes?.reduce((sum, n) => sum + n, 0) !== text.length
+  )) return bad('Invalid sentence lengths')
+
   // 语速在前端用 playbackRate 实现，这里恒定 1.0，
   // 这样同一句无论用什么语速都共用一份缓存
-  const cacheKey = new Request(
-    `https://tts-cache.internal/v1?${new URLSearchParams({ text, zh, en })}`,
-  )
+  const params = new URLSearchParams({ text, zh, en })
+  if (lengths) params.set('lengths', lengths)
+  const cacheKey = new Request(`https://tts-cache.internal/v1?${params}`)
   const cache = caches.default
   const hit = await cache.match(cacheKey)
   if (hit) {
@@ -130,9 +174,13 @@ async function handleTts(req: Request, ctx: ExecutionContext): Promise<Response>
         }))
   if (!runs.length) return bad('没有可朗读的内容')
 
+  // Each voice turn has an independent clock. Only publish single-turn timings.
+  const boundaries: Boundary[] | undefined = sizes && runs.length === 1 ? [] : undefined
   let audio: Uint8Array
   try {
-    audio = await synthesize(await connect(), runs, { rate: 1, pitch: 1, volume: 1 })
+    audio = await synthesize(await connect(), runs, {
+      rate: 1, pitch: 1, volume: 1, boundaries, timeoutMs: sizes ? 60000 : undefined,
+    })
   } catch (e) {
     return bad(`语音合成失败：${(e as Error).message}`, 502)
   }
@@ -146,6 +194,16 @@ async function handleTts(req: Request, ctx: ExecutionContext): Promise<Response>
       ...CORS,
     },
   })
+  if (sizes) {
+    const offsets = boundaries && sentenceOffsets(text, sizes, boundaries)
+    // At 48 kbit/s there are six audio bytes per millisecond.
+    if (!offsets || offsets[offsets.length - 1] >= audio.length / 6) {
+      res.headers.set('Cache-Control', 'no-store')
+      return res
+    }
+    res.headers.set('X-Sentence-Offsets', JSON.stringify(offsets))
+    res.headers.set('Access-Control-Expose-Headers', 'X-Sentence-Offsets')
+  }
   ctx.waitUntil(cache.put(cacheKey, res.clone()))
   return res
 }

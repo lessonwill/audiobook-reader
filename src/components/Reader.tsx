@@ -5,6 +5,7 @@ import type { EpubImageLoader } from '../lib/epub'
 import type { Block, BookMeta, Bookmark, Settings } from '../lib/types'
 import { BookCover } from './Cover'
 import PlayerBar from './PlayerBar'
+import ChapterCache from './ChapterCache'
 
 interface Props {
   book: BookMeta
@@ -102,7 +103,11 @@ export default function Reader({
 
   /* 语速 / 音色改变后重念当前句，让调节立刻有反馈 */
   const restart = player.restartSentence
-  const voiceKey = `${settings.rate}|${settings.zhVoiceURI}|${settings.enVoiceURI}|${settings.pitch}`
+  const audioKey = JSON.stringify([
+    settings.apiBase, settings.cloudZhVoice, settings.cloudEnVoice,
+    settings.singleVoiceMixed, settings.sentenceGap,
+  ])
+  const voiceKey = `${settings.rate}|${settings.zhVoiceURI}|${settings.enVoiceURI}|${settings.pitch}|${audioKey}`
   const firstVoiceRun = useRef(true)
   useEffect(() => {
     if (firstVoiceRun.current) {
@@ -223,6 +228,14 @@ export default function Reader({
             </button>
           </div>
         </div>
+
+        {settings.engine === 'cloud' && player.chapter && !player.loading && (
+          <ChapterCache
+            key={`${book.id}:${player.chapterIndex}:${audioKey}`}
+            chapter={player.chapter}
+            settings={settings}
+          />
+        )}
 
         <div className="side-tabs">
           <button className={tab === 'toc' ? 'on' : ''} onClick={() => setTab('toc')}>

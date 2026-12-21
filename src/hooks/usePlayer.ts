@@ -4,9 +4,10 @@ import { EpubImageLoader } from '../lib/epub'
 import { MOBI_PARSER_VERSION, parseMobi } from '../lib/mobi'
 import { computePercent } from '../lib/import'
 import { relocate } from '../lib/cloudMerge'
+import { canGroup, planChapter, type Passage } from '../lib/narration'
 import { RemoteSpeaker } from '../lib/remoteTts'
 import { markDirty } from '../lib/sync'
-import { Speaker, ttsSupported, type SpeechEngine } from '../lib/tts'
+import { Speaker, ttsSupported, type SpeechEngine, type SpeakHandlers } from '../lib/tts'
 import type { BookMeta, Chapter, Settings } from '../lib/types'
 import { WakeKeeper } from '../lib/wake'
 
@@ -74,6 +75,7 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
 
   // 朗读回调链路里要拿最新值，全部走 ref，避免闭包读到旧 state
   const sentencesRef = useRef<string[]>([])
+  const passagesRef = useRef<Passage[]>([])
   const sentenceIndexRef = useRef(0)
   const chapterIndexRef = useRef(0)
   const statusRef = useRef<PlayStatus>('idle')
@@ -123,6 +125,7 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
       }
       const flat = c.blocks.flatMap((b) => b.sentences)
       sentencesRef.current = flat
+      passagesRef.current = planChapter(c, true).flatMap(p => p.sentences.map(() => p))
       chapterIndexRef.current = clamped
       setChapter(c)
       setChapterIndex(clamped)
@@ -168,6 +171,10 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
       moved.current = true
       clearGap()
       const list = sentencesRef.current
+      const prefs = settingsRef.current
+      if (speakerRef.current === cloudSpeaker) {
+        while (index < list.length && !passagesRef.current[index]?.sentences[0]) index++
+      }
       if (index >= list.length) {
         onChapterFinished()
         return
@@ -178,31 +185,46 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
       setStatusBoth('playing')
       void wake.start(settingsRef.current.engine === 'browser')
 
-      speakerRef.current.speak(list[i], settingsRef.current, {
-        onDone: () => {
+      const handlers: SpeakHandlers = {
+        onSentence: offset => {
+          sentenceIndexRef.current = i + offset
+          setSentenceIndex(i + offset)
+        },
+        onDone: (advance = 1) => {
           if (statusRef.current !== 'playing') return
           const gap = settingsRef.current.sentenceGap
           if (gap > 0) {
-            gapTimer.current = window.setTimeout(() => startRef.current(i + 1), gap)
+            gapTimer.current = window.setTimeout(() => startRef.current(i + advance), gap)
           } else {
-            startRef.current(i + 1)
+            startRef.current(i + advance)
           }
         },
         onError: (message) => {
           setError(message)
           finishBook()
         },
-      })
+      }
+      if (speakerRef.current !== cloudSpeaker) {
+        speakerRef.current.speak(list[i], prefs, handlers)
+        return
+      }
+      const grouped = canGroup(prefs)
+      const at = (n: number) => {
+        const passage = passagesRef.current[n]
+        return grouped ? passage : { start: n, sentences: [passage.sentences[n - passage.start]] }
+      }
+      const current = at(i)
+      cloudSpeaker.speakPassage(current.sentences, i - current.start, prefs, handlers)
 
-      // 云端引擎提前把下一句拉进浏览器缓存，换句时才不会卡顿
-      const speaker = speakerRef.current
-      if (speaker.prefetch && sentenceIndexRef.current === i) {
-        for (const ahead of list.slice(i + 1, i + 3)) {
-          speaker.prefetch(ahead, settingsRef.current)
-        }
+      // Warm the immediate playback window even without background chapter downloads.
+      let next = current.start + current.sentences.length
+      for (let n = 0; n < 2 && next < list.length; n++) {
+        const ahead = at(next)
+        cloudSpeaker.prefetch(ahead.sentences, prefs)
+        next += ahead.sentences.length
       }
     },
-    [wake, onChapterFinished, finishBook, setStatusBoth],
+    [wake, onChapterFinished, finishBook, setStatusBoth, cloudSpeaker],
   )
   startRef.current = startSentence
 
@@ -217,7 +239,7 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
       return
     }
     speakerRef.current.prime()
-    if (statusRef.current === 'paused') {
+    if (statusRef.current === 'paused' && speakerRef.current.paused) {
       speakerRef.current.resume()
       setStatusBoth('playing')
       void wake.start(settingsRef.current.engine === 'browser')

@@ -75,13 +75,13 @@ function ts(): string {
   return new Date().toUTCString().replace('GMT', 'GMT+0000 (Coordinated Universal Time)')
 }
 
-export function speechConfigMessage(): string {
+export function speechConfigMessage(timed = false): string {
   return (
     `X-Timestamp:${ts()}\r\n` +
     'Content-Type:application/json; charset=utf-8\r\n' +
     'Path:speech.config\r\n\r\n' +
     '{"context":{"synthesis":{"audio":{"metadataoptions":{' +
-    '"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"false"},' +
+    `"sentenceBoundaryEnabled":"${timed}","wordBoundaryEnabled":"${timed}"},` +
     '"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}\r\n'
   )
 }
@@ -195,7 +195,28 @@ export interface SynthRun {
   voice: string
 }
 
+export interface Boundary {
+  type: 'WordBoundary' | 'SentenceBoundary'
+  text: string
+  startMs: number
+}
+
+function readBoundaries(frame: string, output: Boundary[]) {
+  try {
+    const events = JSON.parse(frame.slice(frame.indexOf('\r\n\r\n') + 4)).Metadata
+    for (const { Type, Data } of events) {
+      if (Type !== 'WordBoundary' && Type !== 'SentenceBoundary') continue
+      if (typeof Data?.text?.Text !== 'string' || !Number.isFinite(Data.Offset)) continue
+      // Microsoft timestamps use 100 ns ticks relative to the start of this turn.
+      output.push({ type: Type, text: Data.text.Text, startMs: Math.round(Data.Offset / 10000) })
+    }
+  } catch {
+    // Optional metadata must never break ordinary audio playback.
+  }
+}
+
 export interface SynthOptions {
+  boundaries?: Boundary[]
   rate: number
   pitch: number
   volume: number
@@ -278,7 +299,9 @@ export function synthesize(
       if (settled) return
       if (typeof data === 'string') {
         // turn.end 表示当前这段读完了，可以发下一段
-        if (textFramePath(data) === 'turn.end') sendNext()
+        const path = textFramePath(data)
+        if (path === 'audio.metadata' && opt.boundaries) readBoundaries(data, opt.boundaries)
+        if (path === 'turn.end') sendNext()
         return
       }
       const { path, audio } = await parseBinaryFrame(data)
@@ -290,11 +313,14 @@ export function synthesize(
     })
     // 关闭也要排在队列末尾，否则最后几片音频可能还没转完就被判定为空
     socket.onClose(() => {
-      queue = queue.then(() => finish()).catch(fail)
+      queue = queue.then(() => {
+        if (opt.boundaries && !settled) fail(new Error('Incomplete timed synthesis'))
+        else finish()
+      }).catch(fail)
     })
     socket.onError((err) => fail(err))
 
-    socket.send(speechConfigMessage())
+    socket.send(speechConfigMessage(!!opt.boundaries))
     sendNext()
   })
 }

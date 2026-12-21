@@ -1,7 +1,14 @@
+import { fetchNarration } from './chapterAudio'
+import { readOffsets, speechUrl } from './narration'
 import { monoWav } from './wav'
 import { silentWavUrl } from './wake'
 import { sanitizeForSpeech } from './segment'
 import type { SpeechEngine, SpeakHandlers, VoicePrefs } from './tts'
+
+interface Clip {
+  blob: Blob
+  offsets: number[] // Seconds on the trimmed audio timeline.
+}
 
 /**
  * 云端朗读引擎：句子交给自家 Worker 用微软神经音色合成，返回 MP3 播放。
@@ -17,7 +24,8 @@ export class RemoteSpeaker implements SpeechEngine {
   private audio: HTMLAudioElement | null = null
   private token = 0
   private handlers: SpeakHandlers | null = null
-  private clips = new Map<string, Promise<Blob>>()
+  private clips = new Map<string, Promise<Clip | null>>()
+  private cueTimer?: number
   private decoder?: OfflineAudioContext
   private rate = 1
   private volume = 1
@@ -50,19 +58,14 @@ export class RemoteSpeaker implements SpeechEngine {
     return this.audio
   }
 
-  private url(text: string, prefs: VoicePrefs): string {
-    const base = (prefs.apiBase || '').replace(/\/+$/, '')
-    const zh = prefs.cloudZhVoice || 'zh-CN-XiaoxiaoNeural'
-    const q = new URLSearchParams({
-      text: sanitizeForSpeech(text),
-      zh,
-      en: prefs.singleVoiceMixed ? zh : prefs.cloudEnVoice || 'en-US-AriaNeural',
-    })
-    return `${base}/api/tts?${q}`
+  private clearCues() {
+    window.clearInterval(this.cueTimer)
+    this.cueTimer = undefined
   }
 
   private onEnded() {
     if (!this._speaking || !this.objectUrl || this.audio?.currentSrc !== this.objectUrl) return
+    this.clearCues()
     this._speaking = false
     const h = this.handlers
     this.handlers = null
@@ -75,8 +78,11 @@ export class RemoteSpeaker implements SpeechEngine {
     this.objectUrl = null
   }
 
-  private async fetchAudio(url: string): Promise<Blob> {
-    const res = await fetch(url)
+  private async fetchAudio(url: string, count: number): Promise<Clip | null> {
+    const res = await fetchNarration(url)
+    // Older endpoints and texts without reliable timing use single clips.
+    const offsets = readOffsets(res, count)
+    if (!offsets || (count > 1 && !res.ok)) return null
     const type = res.headers.get('content-type') ?? ''
     if (!res.ok || !type.startsWith('audio/')) {
       let detail = `HTTP ${res.status}`
@@ -91,46 +97,67 @@ export class RemoteSpeaker implements SpeechEngine {
     }
     const source = await res.blob()
     try {
-      return await this.shortenSilence(source)
+      return await this.shortenSilence(source, offsets)
     } catch {
       // Native playback may support a format that Web Audio cannot decode.
-      return source
+      return count === 1 ? { blob: source, offsets } : null
     }
   }
 
-  private async shortenSilence(source: Blob): Promise<Blob> {
+  private async shortenSilence(source: Blob, offsets: number[]): Promise<Clip | null> {
     this.decoder ??= new OfflineAudioContext(1, 1, 24000)
     const audio = await this.decoder.decodeAudioData(await source.arrayBuffer())
-    if (audio.numberOfChannels !== 1) return source
+    const fallback = offsets.length === 1 ? { blob: source, offsets } : null
+    if (audio.numberOfChannels !== 1) return fallback
     const samples = audio.getChannelData(0)
-    // Keep quiet consonants and articulation around the outermost audible samples.
+    const rate = audio.sampleRate
     const threshold = 0.001
     let start = 0
     let end = samples.length
     while (start < end && Math.abs(samples[start]) < threshold) start++
     while (end > start && Math.abs(samples[end - 1]) < threshold) end--
-    if (end === start) return source
-    start = Math.max(0, start - Math.round(audio.sampleRate * 0.05))
-    end = Math.min(samples.length, end + Math.round(audio.sampleRate * 0.10))
-    if (start === 0 && end === samples.length) return source
+    if (end === start) return fallback
+    start = Math.max(0, start - Math.round(rate * 0.05))
+    end = Math.min(samples.length, end + Math.round(rate * 0.10))
 
-    const wav = monoWav(audio.sampleRate, end - start)
+    // Only trim quiet samples immediately before a known sentence boundary.
+    // Leave 130 ms of trailing room plus the next word's own lead-in.
+    const times = [0]
+    let removed = 0
+    let previous = start
+    for (const offset of offsets.slice(1)) {
+      const cue = Math.round(offset * rate / 1000)
+      if (cue <= previous || cue >= end) return null
+      let quiet = cue
+      while (quiet > previous && Math.abs(samples[quiet - 1]) < threshold) quiet--
+      if (quiet === previous) return null
+      const cut = Math.min(cue, quiet + Math.round(rate * 0.13))
+      samples.copyWithin(previous - removed, previous, cut)
+      removed += cue - cut
+      times.push((cue - removed - start) / rate)
+      previous = cue
+    }
+    samples.copyWithin(previous - removed, previous, end)
+    end -= removed
+    if (start === 0 && end === samples.length) return { blob: source, offsets: times }
+    const wav = monoWav(rate, end - start)
     const view = new DataView(wav, 44)
     for (let i = start; i < end; i++) {
       const value = Math.round(samples[i] * 32768)
       view.setInt16((i - start) * 2, Math.max(-32768, Math.min(32767, value)), true)
     }
-    return new Blob([wav], { type: 'audio/wav' })
+    return { blob: new Blob([wav], { type: 'audio/wav' }), offsets: times }
   }
 
-  private clip(url: string): Promise<Blob> {
+  private clip(lines: string[], prefs: VoicePrefs): Promise<Clip | null> {
+    const url = speechUrl(lines, prefs)
     const existing = this.clips.get(url)
     if (existing) {
       this.clips.delete(url)
       this.clips.set(url, existing)
       return existing
     }
-    const pending = this.fetchAudio(url)
+    const pending = this.fetchAudio(url, lines.length)
     this.clips.set(url, pending)
     if (this.clips.size > 3) this.clips.delete(this.clips.keys().next().value!)
     void pending.catch(() => {
@@ -141,6 +168,7 @@ export class RemoteSpeaker implements SpeechEngine {
 
   private onError() {
     if (!this._speaking || !this.objectUrl || this.audio?.currentSrc !== this.objectUrl) return
+    this.clearCues()
     this._speaking = false
     const h = this.handlers
     this.handlers = null
@@ -174,13 +202,18 @@ export class RemoteSpeaker implements SpeechEngine {
   }
 
   speak(text: string, prefs: VoicePrefs, handlers: SpeakHandlers) {
-    text = sanitizeForSpeech(text)
-    if (!text) {
+    this.speakPassage([sanitizeForSpeech(text)], 0, prefs, handlers)
+  }
+
+  speakPassage(lines: string[], first: number, prefs: VoicePrefs, handlers: SpeakHandlers) {
+    if (!lines[first]) {
       handlers.onDone()
       return
     }
     const token = ++this.token
     const a = this.el()
+    this.clearCues()
+    if (this.objectUrl) a.pause()
     this.handlers = handlers
     this._speaking = true
     this._paused = false
@@ -189,16 +222,38 @@ export class RemoteSpeaker implements SpeechEngine {
     a.muted = false
     this.applyRate()
     this.clearObjectUrl()
-    void this.clip(this.url(text, prefs))
-      .then((blob) => {
+    void this.clip(lines, prefs)
+      .catch(error => {
+        // Retry the current sentence alone if the passage cannot be fetched.
+        if (lines.length > 1) return null
+        throw error
+      })
+      .then(async (passage) => {
         if (token !== this.token) return
+        const clip = passage ?? await this.clip([lines[first]], prefs)
+        if (token !== this.token || !clip) return
+        if (!passage && first + 1 < lines.length) this.prefetch([lines[first + 1]], prefs)
+        const { blob, offsets } = clip
+        if (offsets.length > 1) {
+          let cue = first
+          this.handlers = { ...handlers, onDone: () => handlers.onDone(lines.length - first) }
+          this.cueTimer = window.setInterval(() => {
+            if (a.paused || a.seeking || a.currentSrc !== this.objectUrl) return
+            while (cue + 1 < offsets.length && a.currentTime >= offsets[cue + 1]) {
+              cue++
+              handlers.onSentence?.(cue - first)
+            }
+          }, 50)
+        }
         this.objectUrl = URL.createObjectURL(blob)
         a.src = this.objectUrl
+        if (passage && first) a.currentTime = offsets[first]
         this.applyRate()
         if (!this._paused) return a.play()
       })
       .catch((err: DOMException | Error) => {
-        if (token !== this.token) return
+        if (token !== this.token || (this._paused && err.name === 'AbortError')) return
+        this.clearCues()
         this._speaking = false
         this.handlers = null
         handlers.onError?.(
@@ -210,8 +265,8 @@ export class RemoteSpeaker implements SpeechEngine {
   }
 
   /** 提前把下一句拉进浏览器缓存，换句时不卡顿 */
-  prefetch(text: string, prefs: VoicePrefs) {
-    if (sanitizeForSpeech(text)) void this.clip(this.url(text, prefs))
+  prefetch(lines: string[], prefs: VoicePrefs) {
+    if (lines[0]) void this.clip(lines, prefs)
   }
 
   pause() {
@@ -230,6 +285,7 @@ export class RemoteSpeaker implements SpeechEngine {
   }
 
   stop() {
+    this.clearCues()
     this.clips.clear()
     this.token++
     this._speaking = false
