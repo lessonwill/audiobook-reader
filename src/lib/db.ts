@@ -254,7 +254,12 @@ export async function loadSettings(): Promise<Settings> {
   const raw = await tx(STORE_KV, 'readonly', (t) =>
     wrap(t.objectStore(STORE_KV).get('settings') as IDBRequest<Partial<Settings>>),
   )
-  return { ...DEFAULT_SETTINGS, ...(raw ?? {}) }
+  const settings = { ...DEFAULT_SETTINGS, ...(raw ?? {}) }
+  // Local or synced preferences may reference a provider from an earlier build.
+  if (settings.engine !== 'browser' && settings.engine !== 'cloud') {
+    settings.engine = DEFAULT_SETTINGS.engine
+  }
+  return settings
 }
 
 export async function saveSettings(s: Settings, stampTime = true): Promise<void> {
