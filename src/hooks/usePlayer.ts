@@ -178,10 +178,6 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
       setStatusBoth('playing')
       void wake.start(settingsRef.current.engine === 'browser')
 
-      // 云端引擎提前把下一句拉进浏览器缓存，换句时才不会卡顿
-      const ahead = list[i + 1]
-      if (ahead) speakerRef.current.prefetch?.(ahead, settingsRef.current)
-
       speakerRef.current.speak(list[i], settingsRef.current, {
         onDone: () => {
           if (statusRef.current !== 'playing') return
@@ -197,6 +193,14 @@ export function usePlayer(book: BookMeta, settings: Settings): Player {
           finishBook()
         },
       })
+
+      // 云端引擎提前把下一句拉进浏览器缓存，换句时才不会卡顿
+      const speaker = speakerRef.current
+      if (speaker.prefetch && sentenceIndexRef.current === i) {
+        for (const ahead of list.slice(i + 1, i + 3)) {
+          speaker.prefetch(ahead, settingsRef.current)
+        }
+      }
     },
     [wake, onChapterFinished, finishBook, setStatusBoth],
   )

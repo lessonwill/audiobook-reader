@@ -1,3 +1,4 @@
+import { monoWav } from './wav'
 import { silentWavUrl } from './wake'
 import { sanitizeForSpeech } from './segment'
 import type { SpeechEngine, SpeakHandlers, VoicePrefs } from './tts'
@@ -16,7 +17,8 @@ export class RemoteSpeaker implements SpeechEngine {
   private audio: HTMLAudioElement | null = null
   private token = 0
   private handlers: SpeakHandlers | null = null
-  private prefetched = new Set<string>()
+  private clips = new Map<string, Promise<Blob>>()
+  private decoder?: OfflineAudioContext
   private rate = 1
   private volume = 1
   private objectUrl: string | null = null
@@ -87,7 +89,54 @@ export class RemoteSpeaker implements SpeechEngine {
       }
       throw new Error(detail)
     }
-    return res.blob()
+    const source = await res.blob()
+    try {
+      return await this.shortenSilence(source)
+    } catch {
+      // Native playback may support a format that Web Audio cannot decode.
+      return source
+    }
+  }
+
+  private async shortenSilence(source: Blob): Promise<Blob> {
+    this.decoder ??= new OfflineAudioContext(1, 1, 24000)
+    const audio = await this.decoder.decodeAudioData(await source.arrayBuffer())
+    if (audio.numberOfChannels !== 1) return source
+    const samples = audio.getChannelData(0)
+    // Keep quiet consonants and articulation around the outermost audible samples.
+    const threshold = 0.001
+    let start = 0
+    let end = samples.length
+    while (start < end && Math.abs(samples[start]) < threshold) start++
+    while (end > start && Math.abs(samples[end - 1]) < threshold) end--
+    if (end === start) return source
+    start = Math.max(0, start - Math.round(audio.sampleRate * 0.05))
+    end = Math.min(samples.length, end + Math.round(audio.sampleRate * 0.10))
+    if (start === 0 && end === samples.length) return source
+
+    const wav = monoWav(audio.sampleRate, end - start)
+    const view = new DataView(wav, 44)
+    for (let i = start; i < end; i++) {
+      const value = Math.round(samples[i] * 32768)
+      view.setInt16((i - start) * 2, Math.max(-32768, Math.min(32767, value)), true)
+    }
+    return new Blob([wav], { type: 'audio/wav' })
+  }
+
+  private clip(url: string): Promise<Blob> {
+    const existing = this.clips.get(url)
+    if (existing) {
+      this.clips.delete(url)
+      this.clips.set(url, existing)
+      return existing
+    }
+    const pending = this.fetchAudio(url)
+    this.clips.set(url, pending)
+    if (this.clips.size > 3) this.clips.delete(this.clips.keys().next().value!)
+    void pending.catch(() => {
+      if (this.clips.get(url) === pending) this.clips.delete(url)
+    })
+    return pending
   }
 
   private onError() {
@@ -140,7 +189,7 @@ export class RemoteSpeaker implements SpeechEngine {
     a.muted = false
     this.applyRate()
     this.clearObjectUrl()
-    void this.fetchAudio(this.url(text, prefs))
+    void this.clip(this.url(text, prefs))
       .then((blob) => {
         if (token !== this.token) return
         this.objectUrl = URL.createObjectURL(blob)
@@ -162,14 +211,7 @@ export class RemoteSpeaker implements SpeechEngine {
 
   /** 提前把下一句拉进浏览器缓存，换句时不卡顿 */
   prefetch(text: string, prefs: VoicePrefs) {
-    const url = this.url(text, prefs)
-    if (this.prefetched.has(url)) return
-    // 只留最近若干条，避免长时间朗读把集合撑大
-    if (this.prefetched.size > 40) this.prefetched.clear()
-    this.prefetched.add(url)
-    void fetch(url).catch(() => {
-      this.prefetched.delete(url)
-    })
+    if (sanitizeForSpeech(text)) void this.clip(this.url(text, prefs))
   }
 
   pause() {
@@ -188,6 +230,7 @@ export class RemoteSpeaker implements SpeechEngine {
   }
 
   stop() {
+    this.clips.clear()
     this.token++
     this._speaking = false
     this._paused = false
