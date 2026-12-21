@@ -491,6 +491,30 @@ body[data-theme='dark'] .warn {
   font-size: 12px;
 }
 
+.chapter-cache {
+  padding: 10px 18px;
+  border-block: 1px solid var(--line);
+  font-size: 13px;
+}
+.chapter-cache label,
+.chapter-cache div {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.chapter-cache input {
+  margin: 0;
+  accent-color: var(--accent);
+}
+.chapter-cache div {
+  justify-content: space-between;
+  min-height: 34px;
+}
+.chapter-cache small {
+  display: block;
+  color: var(--muted);
+}
+
 .side-tabs {
   display: flex;
   padding: 0 12px;

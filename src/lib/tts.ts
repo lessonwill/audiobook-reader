@@ -17,7 +17,8 @@ export interface VoicePrefs {
 }
 
 export interface SpeakHandlers {
-  onDone: () => void
+  onDone: (advance?: number) => void
+  onSentence?: (offset: number) => void
   onError?: (message: string) => void
 }
 
@@ -31,7 +32,7 @@ export interface SpeechEngine {
   resume(): void
   stop(): void
   /** 可选：提前准备下一句 */
-  prefetch?(text: string, prefs: VoicePrefs): void
+  prefetch?(lines: string[], prefs: VoicePrefs): void
 }
 
 export function ttsSupported(): boolean {

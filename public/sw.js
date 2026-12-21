@@ -10,10 +10,13 @@ self.addEventListener('install', (event) => {
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(
-    caches
-      .keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
-      .then(() => self.clients.claim()),
+    caches.open(CACHE).then(async (shell) => {
+      // Retire legacy audio entries with clear-text URLs, keeping other offline assets.
+      for (const key of await shell.keys()) {
+        if (new URL(key.url).pathname === '/api/tts') await shell.delete(key)
+      }
+      await self.clients.claim()
+    }),
   )
 })
 
@@ -23,7 +26,9 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(req.url)
   if (url.origin !== self.location.origin) return
 
-  // 账号和同步必须每次回源。音频（/api/tts）内容不变，仍走缓存
+  // Speech uses a separate bounded cache shared by playback and chapter preparation.
+  if (url.pathname === '/api/tts') return
+  // 账号和同步必须每次回源。
   if (url.pathname.startsWith('/api/auth') || url.pathname === '/api/sync') return
 
   // 页面导航：优先网络，断网时回落到缓存的壳
