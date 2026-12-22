@@ -234,7 +234,7 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
     func toggle() { playing ? pause() : play() }
 
     func play() {
-        guard !playing, let chapter, cache.deleting != book?.id else { return }
+        guard !playing, let chapter, !cache.clearingAll, cache.deleting != book?.id else { return }
         do {
             try activate()
             playing = true
