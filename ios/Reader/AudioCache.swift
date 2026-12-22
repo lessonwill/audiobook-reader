@@ -12,6 +12,44 @@ final class AudioCache: ObservableObject {
     @Published private(set) var failures: [Int: String] = [:]
     @Published private(set) var running = false
     private var job: Task<Void, Never>?
+    private let storage = CacheStorage(directory: SpeechFiles.shared.folder, voices: Array(Playback.voices.dropFirst()))
+    @Published private(set) var usage: [String: CacheUsage] = [:]
+    @Published private(set) var deleting: String?
+    @Published var storageError: String?
+    private var scan = 0
+
+    func refresh(_ library: [String: URL]) async {
+        scan += 1
+        let current = scan
+        do {
+            let result = try await storage.usage(library)
+            if scan == current && !Task.isCancelled {
+                usage = result
+                storageError = nil
+            }
+        } catch {
+            if !Task.isCancelled && scan == current { storageError = error.localizedDescription }
+        }
+    }
+
+    func remove(_ audio: Playback, book: String, chapters: Set<Int>?) async {
+        guard deleting == nil, !(running && bookID == book) else { return }
+        deleting = book
+        defer { deleting = nil }
+        await audio.releaseCache(for: book)
+        do {
+            try await storage.remove(audio.localBooks, book: book, chapters: chapters)
+            if bookID == book {
+                completed.removeAll()
+                failures.removeAll()
+                bookID = ""
+            }
+            await refresh(audio.localBooks)
+        } catch {
+            await refresh(audio.localBooks)
+            storageError = error.localizedDescription
+        }
+    }
 
     static func render(_ book: Book, index: Int, voice: String, offset: Int = 0,
                        progress: (String) -> Void) async throws {
@@ -25,7 +63,7 @@ final class AudioCache: ObservableObject {
         for i in Array(offset..<passages.count) + Array(0..<offset) {
             try Task.checkCancellation()
             progress("Chapter \(index + 1) · Passage \(done + 1) of \(passages.count)")
-            files[i] = try await speech.clip(passages[i], voice: voice, staging: staging)
+            files[i] = try await speech.clip(passages[i], voice: voice, owner: CacheOwner(book: book.id, chapter: index), staging: staging)
             done += 1
         }
         try Task.checkCancellation()
@@ -41,7 +79,7 @@ final class AudioCache: ObservableObject {
 
     func start(_ book: Book, voice: String, chapters: Set<Int>) {
         let queue = book.chapters.indices.filter { chapters.contains($0) }
-        guard !running, !queue.isEmpty else { return }
+        guard !running, deleting == nil, !queue.isEmpty else { return }
         bookID = book.id
         title = book.title
         self.voice = voice
@@ -91,21 +129,32 @@ struct AudioCacheLink: View {
                         Button("Stop caching", role: .cancel) { cache.stop() }
                     }
                 }
+                if let error = cache.storageError {
+                    Text(error).foregroundStyle(.red)
+                }
                 Section("Choose a book") {
                     if audio.shelf.isEmpty { Text("Import or download a book first.").foregroundStyle(.secondary) }
                     ForEach(audio.shelf) { entry in
                         NavigationLink {
                             BookCacheView(entry: entry, cache: cache)
                         } label: {
-                            VStack(alignment: .leading) {
-                                Text(entry.title).font(.headline)
-                                Text("\(entry.chapters) chapters").font(.caption).foregroundStyle(.secondary)
+                            HStack {
+                                VStack(alignment: .leading) {
+                                    Text(entry.title).font(.headline).lineLimit(2)
+                                    Text("\(entry.chapters) chapters").font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if let usage = cache.usage[entry.id] {
+                                    Text(CacheUsage.label(usage.bytes)).monospacedDigit().font(.subheadline)
+                                } else if cache.storageError == nil { ProgressView() }
                             }
                         }
                     }
                 }
             }
             .navigationTitle("Audio cache")
+            .task(id: cache.running) { await cache.refresh(audio.localBooks) }
+            .refreshable { await cache.refresh(audio.localBooks) }
         } label: {
             Label("Audio cache", systemImage: "arrow.down.circle.fill")
             if cache.running {
@@ -127,6 +176,12 @@ private struct BookCacheView: View {
     @State private var loading = true
     @State private var problem = ""
     @State private var confirmAll = false
+    @State private var removing = false
+    @State private var confirmDelete = false
+    @State private var deleteAll = false
+    private var usage: CacheUsage { cache.usage[entry.id] ?? CacheUsage() }
+    private var hasFiles: Bool { !usage.chapters.isEmpty }
+    private var canRemove: Bool { cache.deleting == nil && !(cache.running && cache.bookID == entry.id) }
 
     private var matching: Bool { cache.bookID == entry.id && cache.voice == voice }
     private var missing: Set<Int> { Set(0..<entry.chapters).subtracting(ready) }
@@ -139,7 +194,7 @@ private struct BookCacheView: View {
                         ForEach(Playback.voices.indices.dropFirst(), id: \.self) { i in
                             Text(Playback.labels[i]).tag(Playback.voices[i])
                         }
-                    }.disabled(cache.running)
+                    }.disabled(cache.running || removing)
                     if voice != audio.voice {
                         Text("Select the same voice in reading settings for offline playback.").font(.footnote)
                     }
@@ -158,27 +213,50 @@ private struct BookCacheView: View {
                         if cache.running {
                             ProgressView(value: Double(cache.completed.count + cache.failures.count), total: Double(cache.total))
                             Button("Stop caching", role: .cancel) { cache.stop() }
-                        } else if !cache.failures.isEmpty {
+                        } else if !cache.failures.isEmpty && !removing {
                             Button("Retry failed (\(cache.failures.count))") {
                                 begin(book, indexes: Set(cache.failures.keys))
                             }
                         }
                     }
                 }
-                if !loading && !cache.running && !missing.isEmpty {
+                if !loading && !cache.running && !removing && !missing.isEmpty {
                     Section {
                         Button("Cache selected (\(selected.count))") { begin(book, indexes: selected) }
                             .disabled(selected.isEmpty)
                         Button("Cache entire book") { confirmAll = true }
                     }
                 }
-                Section("Chapters") {
+                if let error = cache.storageError { Text(error).foregroundStyle(.red) }
+                if hasFiles {
+                    Section {
+                        LabeledContent("All voices", value: CacheUsage.label(usage.bytes))
+                        if removing {
+                            Button("Delete selected (\(selected.count))", role: .destructive) {
+                                deleteAll = false
+                                confirmDelete = true
+                            }.disabled(selected.isEmpty)
+                            Button("Cancel") { changeMode(false) }
+                        } else {
+                            Button("Select chapters to delete") { changeMode(true) }
+                            Button("Clear book cache", role: .destructive) {
+                                deleteAll = true
+                                confirmDelete = true
+                            }
+                        }
+                    } header: { Text("Storage") }
+                    footer: {
+                        if !canRemove { Text("Stop caching this book before deleting its audio.") }
+                    }
+                    .disabled(!canRemove || loading)
+                }
+                Section(removing ? "Select chapters to delete" : "Chapters") {
                     ForEach(book.chapters.indices, id: \.self) { i in
                         Button {
                             if !selected.insert(i).inserted { selected.remove(i) }
                         } label: {
                             HStack {
-                                Image(systemName: ready.contains(i) ? "checkmark.circle.fill" :
+                                Image(systemName: !removing && ready.contains(i) ? "checkmark.circle.fill" :
                                         selected.contains(i) ? "checkmark.square.fill" : "square")
                                 VStack(alignment: .leading) {
                                     Text(book.chapters[i].title).lineLimit(2)
@@ -188,8 +266,12 @@ private struct BookCacheView: View {
                                         Text(reason).font(.caption).foregroundStyle(.red)
                                     }
                                 }
+                                Spacer()
+                                if let bytes = usage.chapters[i] {
+                                    Text(CacheUsage.label(bytes)).font(.caption).monospacedDigit()
+                                }
                             }
-                        }.disabled(ready.contains(i) || cache.running || loading)
+                        }.disabled(loading || (removing ? usage.chapters[i] == nil : ready.contains(i) || cache.running))
                     }
                 }
             } else if !problem.isEmpty {
@@ -200,6 +282,27 @@ private struct BookCacheView: View {
         }
         .navigationTitle("Audio cache")
         .navigationBarTitleDisplayMode(.inline)
+        .disabled(cache.deleting != nil)
+        .overlay {
+            if cache.deleting == entry.id {
+                ProgressView("Deleting audio...").padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+            }
+        }
+        .task(id: cache.running) { await cache.refresh(audio.localBooks) }
+        .confirmationDialog(deleteAll ? "Clear all audio for this book?" : "Delete audio for \(selected.count) chapters?",
+                            isPresented: $confirmDelete, titleVisibility: .visible) {
+            Button(deleteAll ? "Clear book cache" : "Delete selected audio", role: .destructive) {
+                let targets = deleteAll ? nil : selected
+                Task {
+                    await cache.remove(audio, book: entry.id, chapters: targets)
+                    changeMode(false)
+                    if let book { ready = await SpeechFiles.shared.cachedChapters(book: book, voice: voice) }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Removes all voices for the selected content and pauses cloud playback of this book. Your book and reading position stay on this device.")
+        }
         .task {
             do {
                 let loaded = try await audio.bookForCache(entry)
@@ -226,6 +329,11 @@ private struct BookCacheView: View {
         } message: {
             Text("This can use significant data and storage. Already cached chapters will be skipped.")
         }
+    }
+
+    private func changeMode(_ enabled: Bool) {
+        selected.removeAll()
+        removing = enabled
     }
 
     private func begin(_ book: Book, indexes: Set<Int>) {

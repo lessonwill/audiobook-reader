@@ -151,6 +151,24 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
         }
     }
 
+    var localBooks: [String: URL] {
+        Dictionary(uniqueKeysWithValues: shelf.map { ($0.id, path($0.id)) })
+    }
+
+    // Release queued players and wait for cancelled writers before deleting files.
+    func releaseCache(for id: String) async {
+        guard cloud, book?.id == id else { return }
+        let writers = [request, preload, readAhead]
+        if let player {
+            followTrack()
+            position.seconds = max(0, player.currentTime - (track?.starts[position.passage] ?? 0))
+        }
+        if playing || player != nil { save() }
+        reset()
+        updateMetadata()
+        for writer in writers { await writer?.value }
+    }
+
     func bookForCache(_ item: ShelfEntry) async throws -> Book {
         if let book, book.id == item.id { return book }
         let file = path(item.id)
@@ -216,7 +234,7 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
     func toggle() { playing ? pause() : play() }
 
     func play() {
-        guard !playing, let chapter else { return }
+        guard !playing, let chapter, cache.deleting != book?.id else { return }
         do {
             try activate()
             playing = true
