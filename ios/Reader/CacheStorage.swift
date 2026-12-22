@@ -18,6 +18,33 @@ struct CacheUsage {
     }
 }
 
+// Order is most recently completed first, independently for each book.
+struct FinishedChapters: Codable {
+    private var history: [String: [Int]] = [:]
+
+    func contains(_ chapter: Int, in book: String) -> Bool {
+        history[book]?.contains(chapter) == true
+    }
+
+    mutating func finish(_ chapter: Int, in book: String) {
+        history[book, default: []].removeAll { $0 == chapter }
+        history[book, default: []].insert(chapter, at: 0)
+    }
+
+    mutating func forget(_ book: String, chapters: Set<Int>? = nil) {
+        guard let chapters else { history[book] = nil; return }
+        history[book]?.removeAll { chapters.contains($0) }
+        if history[book]?.isEmpty == true { history[book] = nil }
+    }
+
+    func candidates(keeping count: Int) -> [String: Set<Int>] {
+        history.compactMapValues { order in
+            let older = Set(order.dropFirst(max(0, count)))
+            return older.isEmpty ? nil : older
+        }
+    }
+}
+
 // Only regular files inside the narration cache are eligible for removal.
 // Keep the book library, positions and temporary work directories separate.
 actor CacheStorage {
@@ -136,6 +163,7 @@ actor CacheStorage {
     func remove(_ library: [String: URL], book: String, chapters: Set<Int>?) throws {
         let fm = FileManager.default
         for file in try inventory(library) {
+            try Task.checkCancellation()
             let targets = file.owners.filter { $0.book == book && (chapters?.contains($0.chapter) ?? true) }
             guard !targets.isEmpty else { continue }
             // Retain other owners of shared legacy audio before unlinking the old name.

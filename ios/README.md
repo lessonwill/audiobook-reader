@@ -21,3 +21,9 @@ This edition is text focused. EPUB reads spine content. Kindle import supports u
 Cloud library supports individual books, multiple selection, and serial bulk download. Existing local books are skipped. The original site account retains its existing library.
 
 Email registration is off until the Worker has a private REGISTRATION_MAILER service binding. The service receives POST /registration with email, code and expiresInMinutes, and must return a successful HTTP status only after accepting delivery. Do not log codes or mail payloads. The registration service enforces a ten-minute lifetime, a one-minute resend interval and five verification attempts. Each verified account receives a separate R2 library. No live email service is configured by this change.
+
+## Automatic cleanup
+
+In Library > Audio cache, enable Remove finished chapters and choose Keep per book. It is off by default. The initial retention is three distinct finished chapters per book, ordered by completion time. None removes a chapter after it finishes. Reducing retention can remove older audio immediately. Only completions observed while enabled count. Turning the switch off clears the local cleanup history without removing audio.
+
+A successful finish at the end of a full track or its last passage records a chapter. Jumping forward or starting partway through an untracked chapter does not qualify until playback restarts from the beginning. Replaying or explicitly caching an old chapter removes it from the cleanup list. Cleanup covers all cached voices and leaves the book, progress and other books' shared audio intact. It defers while a manual cache job is running.
