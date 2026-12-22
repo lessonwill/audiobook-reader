@@ -517,7 +517,7 @@ private struct ReadingView: View {
                                 }
                             }.pickerStyle(.inline)
                         } footer: {
-                            Text("Device speech works offline with installed voices. Microsoft voices send passages to read.lessonwill.xyz and prepare the current chapter during playback. Play next chapter also prepares the following chapter. This uses data and storage.")
+                            Text("Device speech works offline with installed voices. Microsoft voices send passages to read.lessonwill.xyz and prepare the current chapter during playback. Configure upcoming chapters in Library > Audio cache. This uses data and storage.")
                         }
                         Section("Reading") {
                             Toggle("Play next chapter", isOn: $audio.autoNext)

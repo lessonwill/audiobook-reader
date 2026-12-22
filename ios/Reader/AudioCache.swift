@@ -24,7 +24,9 @@ final class AudioCache: ObservableObject {
     private var history = UserDefaults.standard.data(forKey: AudioCache.historyKey)
         .flatMap { try? JSONDecoder().decode(FinishedChapters.self, from: $0) } ?? FinishedChapters()
     private var cleanup: Task<Void, Never>?
-    @Published private(set) var cleanupRevision = 0
+    @Published private(set) var cacheRevision = 0
+    func didPrepare() { cacheRevision += 1 }
+
     @Published var automatic = UserDefaults.standard.bool(forKey: "cache.automatic") {
         didSet {
             UserDefaults.standard.set(automatic, forKey: "cache.automatic")
@@ -83,7 +85,7 @@ final class AudioCache: ObservableObject {
                     changed = true
                 }
                 if changed {
-                    self.cleanupRevision += 1
+                    self.cacheRevision += 1
                     await self.refresh(audio.localBooks)
                 }
             } catch {
@@ -191,12 +193,17 @@ final class AudioCache: ObservableObject {
         failures = [:]
         running = true
         step = "Preparing..."
+        let background = audio.cancelWindow()
         job = Task { [weak audio] in
             defer {
                 running = false
                 job = nil
-                if let audio { cleanIfNeeded(audio) }
+                if let audio {
+                    cleanIfNeeded(audio)
+                    audio.prepareWindow()
+                }
             }
+            await background?.value
             let speech = SpeechFiles.shared
             for index in queue {
                 if Task.isCancelled { break }
@@ -243,6 +250,24 @@ struct AudioCacheLink: View {
                 } footer: {
                     Text("Includes all voices and saved audio fragments. Shared files count once.")
                 }
+                Section {
+                    Toggle("Cache upcoming chapters", isOn: $audio.prefetchEnabled)
+                    if audio.prefetchEnabled {
+                        Picker("Chapters ahead", selection: $audio.aheadCount) {
+                            ForEach(1...20, id: \.self) { number in
+                                Text(String(number)).tag(number)
+                            }
+                        }
+                    }
+                    if let status = audio.aheadStatus {
+                        Text(status).font(.footnote).foregroundStyle(.secondary)
+                    }
+                } header: {
+                    Text("Automatic prefetch")
+                } footer: {
+                    Text("The current chapter is always prepared during cloud playback. With Play next chapter on, upcoming chapters are cached in order unless sleep is set to chapter end. Uses data and storage.")
+                }
+
                 Section {
                     Toggle("Remove finished chapters", isOn: $cache.automatic)
                     if cache.automatic {
@@ -308,6 +333,9 @@ struct AudioCacheLink: View {
                 Text("Stops caching and cloud playback. Removes all voices and offline audio. Books, reading positions and your account stay on this device.")
             }
             .task(id: cache.running) { if !cache.clearingAll { await cache.refresh(audio.localBooks) } }
+            .onChange(of: cache.cacheRevision) { _ in
+                Task { await cache.refresh(audio.localBooks) }
+            }
             .refreshable { await cache.refresh(audio.localBooks) }
         } label: {
             Label("Audio cache", systemImage: "arrow.down.circle.fill")
@@ -474,8 +502,8 @@ private struct BookCacheView: View {
             ready = cached
             loading = false
         }
-        .task(id: cache.cleanupRevision) {
-            guard cache.cleanupRevision > 0, let book, !voice.isEmpty else { return }
+        .task(id: cache.cacheRevision) {
+            guard cache.cacheRevision > 0, let book, !voice.isEmpty else { return }
             let current = voice
             let result = await SpeechFiles.shared.cachedChapters(book: book, voice: current)
             if current == voice && !Task.isCancelled { ready = result }
