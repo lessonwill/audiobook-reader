@@ -15,7 +15,37 @@ struct RemoteBook: Decodable, Identifiable {
 
 enum Cloud {
     static let site = URL(string: "https://read.lessonwill.xyz")!
-    static let session = URLSession(configuration: .ephemeral)
+    // Persist the server's expiring cookie, never the password or its derived key.
+    private static let accountSession: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.httpCookieStorage = .shared
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest = 30
+        return URLSession(configuration: config)
+    }()
+    static let speechSession = URLSession(configuration: .ephemeral)
+
+    static func savedUser() async throws -> String? {
+        guard HTTPCookieStorage.shared.cookies(for: site)?.contains(where: { $0.name == "ab_session" }) == true else {
+            return nil
+        }
+        struct Status: Decodable { let user: String? }
+        let data = try await request("api/auth/status")
+        let user = try JSONDecoder().decode(Status.self, from: data).user
+        if user == nil { clearSession() }
+        return user
+    }
+
+    private static func clearSession() {
+        for cookie in HTTPCookieStorage.shared.cookies(for: site) ?? [] where cookie.name == "ab_session" {
+            HTTPCookieStorage.shared.deleteCookie(cookie)
+        }
+    }
+
+    struct SignedOut: LocalizedError {
+        var errorDescription: String? { "Your session has expired. Sign in again." }
+    }
 
     private static func request(_ path: String, body: [String: String]? = nil) async throws -> Data {
         var req = URLRequest(url: site.appendingPathComponent(path))
@@ -24,15 +54,36 @@ enum Cloud {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try JSONEncoder().encode(body)
         }
-        let (data, response) = try await session.data(for: req)
+        let (data, response) = try await accountSession.data(for: req)
         let status = (response as? HTTPURLResponse)?.statusCode
+        if status == 401 && path != "api/auth/login" {
+            clearSession()
+            throw SignedOut()
+        }
         guard status == 200 else {
+            if path.hasPrefix("api/auth/email/") {
+                struct Failure: Decodable { let error: String }
+                if let failure = try? JSONDecoder().decode(Failure.self, from: data) {
+                    throw ReaderIssue(failure.error)
+                }
+                throw ReaderIssue("Email registration is not available yet.")
+            }
             throw ReaderIssue(status == 401 ? "Check your reader account or sign in again." : "The bookshelf is unavailable.")
         }
         return data
     }
 
-    static func login(username: String, password: String) async throws -> [RemoteBook] {
+    static func registrationAvailable() async throws -> Bool {
+        struct Status: Decodable { let emailRegistration: Bool? }
+        let data = try await request("api/auth/status")
+        return try JSONDecoder().decode(Status.self, from: data).emailRegistration == true
+    }
+
+    static func sendCode(to email: String) async throws {
+        _ = try await request("api/auth/email/code", body: ["email": email])
+    }
+
+    static func login(username: String, password: String, registrationCode: String? = nil) async throws -> String {
         let salt = Array("audiobook-reader:\(username.lowercased())".utf8)
         var key = [UInt8](repeating: 0, count: 32)
         let status = password.withCString { ptr in
@@ -40,7 +91,18 @@ enum Cloud {
                                  CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256), 600_000, &key, 32)
         }
         guard status == 0 else { throw ReaderIssue("Could not prepare sign-in.") }
-        _ = try await request("api/auth/login", body: ["username": username, "dk": key.map { String(format: "%02x", $0) }.joined()])
+        let dk = key.map { String(format: "%02x", $0) }.joined()
+        let data: Data
+        if let code = registrationCode {
+            data = try await request("api/auth/email/register", body: ["email": username, "dk": dk, "code": code])
+        } else {
+            data = try await request("api/auth/login", body: ["username": username, "dk": dk])
+        }
+        struct Account: Decodable { let user: String }
+        return try JSONDecoder().decode(Account.self, from: data).user
+    }
+
+    static func library() async throws -> [RemoteBook] {
         struct Library: Decodable { let books: [RemoteBook] }
         let data = try await request("api/sync", body: [:])
         return try JSONDecoder().decode(Library.self, from: data).books.filter { $0.meta.uploaded == true }
@@ -53,9 +115,9 @@ enum Cloud {
         return try Importer.parse(data, name: item.meta.fileName)
     }
 
-    static func logout() async {
-        _ = try? await request("api/auth/logout", body: [:])
-        session.configuration.httpCookieStorage?.removeCookies(since: .distantPast)
+    static func logout() {
+        // Drop local access immediately even when offline.
+        clearSession()
     }
 }
 
@@ -74,7 +136,7 @@ actor SpeechFiles {
             var components = URLComponents(url: Cloud.site.appendingPathComponent("api/tts"), resolvingAgainstBaseURL: false)!
             components.queryItems = [URLQueryItem(name: "text", value: text), URLQueryItem(name: "zh", value: voice), URLQueryItem(name: "en", value: voice)]
             guard let url = components.url else { throw Importer.invalid }
-            let (audio, response) = try await Cloud.session.data(from: url)
+            let (audio, response) = try await Cloud.speechSession.data(from: url)
             guard (response as? HTTPURLResponse)?.statusCode == 200, response.mimeType == "audio/mpeg", audio.count > 96 else {
                 throw ReaderIssue("Speech unavailable. Retry or use the device voice.")
             }

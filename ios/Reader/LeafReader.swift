@@ -126,59 +126,284 @@ private struct CloudView: View {
     let didOpen: () -> Void
     @State private var username = ""
     @State private var password = ""
-    @State private var entries: [RemoteBook]?
+    @State private var account: String?
+    @State private var entries: [RemoteBook] = []
     @State private var problem = ""
     @State private var busy = false
+    @State private var checking = true
+    @State private var registering = false
+    @State private var registrationEnabled = false
+    @State private var code = ""
+    @State private var sentTo = ""
+    @State private var sending = false
+    @State private var resendAt = Date.distantPast
+    @State private var selecting = false
+    @State private var selected = Set<String>()
+    @State private var transfer: Task<Void, Never>?
+    @State private var progress = 0
+    @State private var total = 0
+    @State private var downloading = ""
+    @State private var summary = ""
+    @State private var failed = [String: String]()
+
+    private var trimmedName: String { username.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var email: String { trimmedName.lowercased() }
+    private var validEmail: Bool {
+        email.utf8.count <= 64 && email.range(of: #"^[a-z0-9._+-]+@[a-z0-9-]+(\.[a-z0-9-]+)+$"#, options: .regularExpression) != nil
+    }
+    private var canSubmit: Bool {
+        if !registering { return !trimmedName.isEmpty && !password.isEmpty }
+        return registrationEnabled && validEmail && sentTo == email && code.count == 6 && password.count >= 8
+    }
+
+    private func handle(_ error: Error) {
+        if error is Cloud.SignedOut { signOut() }
+        problem = error.localizedDescription
+    }
+
+    private func signOut() {
+        Cloud.logout()
+        account = nil
+        entries = []
+        username = ""
+        password = ""
+        problem = ""
+        checking = false
+        selecting = false
+        selected.removeAll()
+        failed.removeAll()
+        summary = ""
+        registering = false
+        code = ""
+        sentTo = ""
+    }
+
+    private func restore() async {
+        checking = true
+        problem = ""
+        defer { checking = false }
+        do {
+            account = try await Cloud.savedUser()
+            if account != nil { entries = try await Cloud.library() }
+        } catch { handle(error) }
+    }
+
+    private func sendCode() {
+        guard registrationEnabled, validEmail, !busy, !sending, resendAt <= Date() else { return }
+        sending = true
+        problem = ""
+        code = ""
+        sentTo = ""
+        Task {
+            defer { sending = false }
+            do {
+                try await Cloud.sendCode(to: email)
+                sentTo = email
+                resendAt = Date().addingTimeInterval(60)
+            } catch { handle(error) }
+        }
+    }
+
+    private func signIn() {
+        guard !busy, !checking, !sending, canSubmit else { return }
+        busy = true
+        problem = ""
+        Task {
+            defer { busy = false; password = ""; code = "" }
+            do {
+                account = try await Cloud.login(username: registering ? email : trimmedName, password: password,
+                                                registrationCode: registering ? code : nil)
+                registering = false
+                sentTo = ""
+                entries = try await Cloud.library()
+            } catch { handle(error) }
+        }
+    }
+
+    private func download(_ books: [RemoteBook], open: Bool = false) {
+        guard transfer == nil, !books.isEmpty else { return }
+        problem = ""
+        summary = ""
+        failed.removeAll()
+        selecting = false
+        selected.removeAll()
+        total = books.count
+        progress = 0
+        downloading = books[0].meta.title
+        transfer = Task { @MainActor in
+            defer { transfer = nil }
+            for item in books {
+                if Task.isCancelled { break }
+                downloading = item.meta.title
+                do {
+                    let book = try await Cloud.download(item)
+                    try Task.checkCancellation()
+                    try audio.install(book, openAfterImport: open)
+                    if open {
+                        dismiss()
+                        didOpen()
+                        return
+                    }
+                } catch {
+                    if Task.isCancelled { break }
+                    if error is Cloud.SignedOut { handle(error); return }
+                    failed[item.id] = error.localizedDescription
+                }
+                progress += 1
+            }
+            let prefix = Task.isCancelled ? "Stopped. " : ""
+            summary = "\(prefix)Saved \(progress - failed.count) of \(total) books."
+        }
+    }
+
+    @ViewBuilder private var signInForm: some View {
+        Section {
+            TextField(registering ? "Email" : "Username or email", text: $username)
+                .textContentType(registering ? .emailAddress : .username)
+                .keyboardType(registering ? .emailAddress : .default)
+                .textInputAutocapitalization(.never).autocorrectionDisabled()
+            if registering {
+                if !registrationEnabled {
+                    Text("Email registration is not enabled yet. Existing accounts can still sign in.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                HStack {
+                    TextField("6-digit code", text: $code)
+                        .keyboardType(.numberPad).textContentType(.oneTimeCode)
+                        .onChange(of: code) { value in
+                            code = String(value.filter { $0.isASCII && $0.isNumber }.prefix(6))
+                        }
+                    TimelineView(.periodic(from: .now, by: 1)) { time in
+                        let wait = max(0, Int(ceil(resendAt.timeIntervalSince(time.date))))
+                        Button(sending ? "Sending..." : wait > 0 ? "Resend in \(wait)s" : "Send code", action: sendCode)
+                            .buttonStyle(.bordered)
+                            .disabled(!registrationEnabled || !validEmail || wait > 0)
+                    }
+                }
+                if sentTo == email && !email.isEmpty {
+                    Text("Check your email. The code expires in 10 minutes.").font(.footnote)
+                }
+            }
+            SecureField(registering ? "Password (8 or more characters)" : "Password", text: $password)
+                .textContentType(registering ? .newPassword : .password)
+                .submitLabel(.go).onSubmit(signIn)
+        } footer: {
+            Text(registering ? "Verify your email and set a password for future sign-ins." :
+                "Use your read.lessonwill.xyz account. You stay signed in until the session expires or you sign out.")
+        }
+        Section {
+            Button(action: signIn) {
+                HStack {
+                    if busy { ProgressView().tint(.white) }
+                    Text(registering ? (busy ? "Creating account..." : "Create account") :
+                         (busy ? "Signing in..." : "Sign in")).fontWeight(.semibold)
+                }
+                .frame(maxWidth: .infinity, minHeight: 32)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .disabled(!canSubmit)
+            .listRowInsets(EdgeInsets())
+            .listRowBackground(Color.clear)
+        }
+        Section {
+            Button(registering ? "Already registered? Sign in" : "Create an account") {
+                registering.toggle()
+                if registering {
+                    registrationEnabled = false
+                    Task {
+                        do { registrationEnabled = try await Cloud.registrationAvailable() }
+                        catch { if registering { handle(error) } }
+                    }
+                }
+                password = ""
+                code = ""
+                problem = ""
+            }
+        }
+    }
+
+    @ViewBuilder private func library(_ user: String) -> some View {
+        let local = Set(audio.shelf.map(\.id))
+        let available = entries.filter { !local.contains($0.id) }
+        Section {
+            Label(user, systemImage: "person.crop.circle.fill")
+            Button("Sign out", role: .destructive, action: signOut)
+        }.disabled(transfer != nil)
+        if transfer != nil {
+            Section {
+                ProgressView(value: Double(progress), total: Double(total))
+                Text("\(progress) / \(total) · \(downloading)").font(.footnote).lineLimit(2)
+                Button("Stop download") { transfer?.cancel() }
+            }
+        } else if !available.isEmpty {
+            Section {
+                HStack {
+                    Button(selecting ? "Download selected (\(selected.count))" : "Download all (\(available.count))") {
+                        download(selecting ? available.filter { selected.contains($0.id) } : available)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(selecting && selected.isEmpty)
+                    Spacer()
+                    Button(selecting ? "Cancel" : "Select") {
+                        selecting.toggle()
+                        selected.removeAll()
+                    }.buttonStyle(.borderless)
+                }
+                if !failed.isEmpty {
+                    Button("Retry failed (\(failed.count))") { download(available.filter { failed[$0.id] != nil }) }
+                }
+            } footer: { Text("Only books missing from this device will be downloaded. Keep this screen open.") }
+        }
+        if !summary.isEmpty { Text(summary).foregroundStyle(.secondary) }
+        Section("Books (\(entries.count))") {
+            if entries.isEmpty && problem.isEmpty { Text("No uploaded books.") }
+            ForEach(entries) { item in
+                let saved = local.contains(item.id)
+                Button {
+                    if selecting {
+                        if !selected.insert(item.id).inserted { selected.remove(item.id) }
+                    } else if let entry = audio.shelf.first(where: { $0.id == item.id }) {
+                        audio.open(entry)
+                        if audio.book?.id == item.id { dismiss(); didOpen() }
+                    } else {
+                        download([item], open: true)
+                    }
+                } label: {
+                    HStack {
+                        Image(systemName: saved ? "checkmark.icloud" : selecting ?
+                              (selected.contains(item.id) ? "checkmark.circle.fill" : "circle") : "arrow.down.circle")
+                        VStack(alignment: .leading) {
+                            Text(item.meta.title)
+                            if let error = failed[item.id] { Text(error).font(.caption).foregroundStyle(.red) }
+                        }
+                        Spacer()
+                        if saved { Text("On device").font(.caption).foregroundStyle(.secondary) }
+                    }
+                }.disabled(transfer != nil || (selecting && saved))
+            }
+        }
+    }
 
     var body: some View {
         NavigationStack {
             Form {
-                if let entries {
-                    Section("Available downloads") {
-                        if entries.isEmpty { Text("No uploaded books.") }
-                        ForEach(entries) { item in
-                            Button {
-                                busy = true
-                                Task {
-                                    defer { busy = false }
-                                    do {
-                                        let book = try await Cloud.download(item)
-                                        try audio.install(book)
-                                        dismiss()
-                                        didOpen()
-                                    } catch { problem = error.localizedDescription }
-                                }
-                            } label: { Label(item.meta.title, systemImage: "arrow.down.circle") }
-                        }
-                    }
-                    Button("Sign out") {
-                        Task { await Cloud.logout(); self.entries = nil }
-                    }
-                } else {
+                if checking { ProgressView("Checking your session...") }
+                else if let account { library(account) }
+                else { signInForm }
+                if !problem.isEmpty {
                     Section {
-                        TextField("Username", text: $username)
-                            .textContentType(.username).textInputAutocapitalization(.never).autocorrectionDisabled()
-                        SecureField("Password", text: $password).textContentType(.password)
-                        Button("Sign in") {
-                            busy = true
-                            problem = ""
-                            Task {
-                                defer { busy = false; password = "" }
-                                do { entries = try await Cloud.login(username: username.trimmingCharacters(in: .whitespaces), password: password) }
-                                catch { problem = error.localizedDescription }
-                            }
-                        }.disabled(password.isEmpty || username.isEmpty)
-                    } footer: {
-                        Text("Use your read.lessonwill.xyz account. Downloads are local. Reading progress stays on this device.")
+                        Text(problem).foregroundStyle(.red)
+                        if !registering { Button("Retry connection") { Task { await restore() } } }
                     }
                 }
-                if busy { ProgressView() }
-                if !problem.isEmpty { Text(problem).foregroundStyle(.red) }
             }
-            .disabled(busy)
-            .navigationTitle("Cloud library")
-            .toolbar { Button("Done") { dismiss() }.disabled(busy) }
-            .interactiveDismissDisabled(busy)
+            .disabled(busy || checking || sending)
+            .navigationTitle(registering ? "Create account" : "Cloud library")
+            .toolbar { Button("Done") { dismiss() }.disabled(busy || sending || transfer != nil) }
+            .interactiveDismissDisabled(busy || sending || transfer != nil)
+            .task { await restore() }
+            .onDisappear { transfer?.cancel() }
         }
     }
 }
