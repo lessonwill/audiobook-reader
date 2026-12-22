@@ -130,12 +130,17 @@ enum Importer {
             var piece = ""
             tokenizer.enumerateTokens(in: line.startIndex..<line.endIndex) { range, _ in
                 let sentence = line[range]
-                if !piece.isEmpty && piece.utf16.count + sentence.utf16.count > 180 {
+                // A short opening request lets new books start before long passages render.
+                let target = result.count < 2 ? 40 : 180
+                if !piece.isEmpty && piece.utf16.count + sentence.utf16.count > target {
                     result.append(piece)
                     piece = ""
                 }
                 for char in sentence {
-                    if piece.utf16.count + String(char).utf16.count > 240 {
+                    let opening = result.count < 2
+                    let atBreak = piece.last.map { $0.isPunctuation || $0.isWhitespace } ?? false
+                    if (opening && piece.utf16.count >= 28 && atBreak) ||
+                        piece.utf16.count + String(char).utf16.count > (opening ? 64 : 240) {
                         result.append(piece)
                         piece = ""
                     }

@@ -42,6 +42,7 @@ private struct LibraryView: View {
     var body: some View {
         NavigationStack {
             List {
+                Section { AudioCacheLink(cache: audio.cache) }
                 if audio.shelf.isEmpty {
                     Section {
                         VStack(spacing: 20) {
@@ -482,12 +483,6 @@ private struct ReadingView: View {
                             }
                         }
                         Spacer()
-                        if audio.cloud {
-                            Button(audio.continuous ? "Full chapter" : (audio.preparing ?? "Cache chapter")) {
-                                if audio.preparing != nil { audio.cancelDownload() } else { audio.downloadChapter() }
-                            }.disabled(audio.continuous)
-                            Spacer()
-                        }
                         Menu {
                             Button("Off") { audio.setTimer(0) }
                             Button("End of chapter") { audio.setTimer(-1) }
@@ -522,7 +517,7 @@ private struct ReadingView: View {
                                 }
                             }.pickerStyle(.inline)
                         } footer: {
-                            Text("Device speech works offline with installed voices. Microsoft voices send passages to read.lessonwill.xyz for speech synthesis and cache the returned audio on this device.")
+                            Text("Device speech works offline with installed voices. Microsoft voices send passages to read.lessonwill.xyz and prepare the current chapter during playback. Play next chapter also prepares the following chapter. This uses data and storage.")
                         }
                         Section("Reading") {
                             Toggle("Play next chapter", isOn: $audio.autoNext)
