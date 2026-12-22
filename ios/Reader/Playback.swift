@@ -26,6 +26,19 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
             if oldValue != autoNext { refreshPlan() }
         }
     }
+    @Published var prefetchEnabled = UserDefaults.standard.object(forKey: "cache.prefetchEnabled") as? Bool ?? true {
+        didSet {
+            defaults.set(prefetchEnabled, forKey: "cache.prefetchEnabled")
+            if oldValue != prefetchEnabled { refreshPlan() }
+        }
+    }
+    @Published var aheadCount = UserDefaults.standard.object(forKey: "cache.aheadCount") as? Int ?? 1 {
+        didSet {
+            defaults.set(aheadCount, forKey: "cache.aheadCount")
+            if oldValue != aheadCount { refreshPlan() }
+        }
+    }
+    @Published private(set) var aheadStatus: String?
     @Published var importing = false
 
     static let voices = ["Device", "zh-CN-XiaoxiaoNeural", "zh-CN-YunxiNeural", "zh-CN-YunjianNeural"]
@@ -40,6 +53,7 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
     private var request: Task<Void, Never>?
     private var preload: Task<Void, Never>?
     private var readAhead: Task<Void, Never>?
+    private var renderingIndex: Int?
     private var planID = 0
     private struct NextAudio {
         let cursor: Position
@@ -180,11 +194,16 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
         }.value
     }
 
+    private var window: ClosedRange<Int> {
+        let current = position.chapter
+        let last = max(current, (book?.chapters.count ?? 0) - 1)
+        let ahead = cloud && prefetchEnabled && autoNext && sleep != -1 ? min(20, max(1, aheadCount)) : 0
+        return current...min(current + ahead, last)
+    }
+
     func protectedChapters(for id: String) -> Set<Int> {
         guard book?.id == id, playing || player != nil || spoken != nil || buffering else { return [] }
-        var protected: Set<Int> = [position.chapter]
-        if autoNext && sleep != -1 { protected.insert(position.chapter + 1) }
-        return protected
+        return Set(window)
     }
 
     func delete(_ item: ShelfEntry) {
@@ -322,8 +341,8 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
         let crossed = position.chapter != next.cursor.chapter
         if crossed {
             playedFromStart = true
-            readAhead?.cancel()
-            readAhead = nil
+            // Let an in-flight future chapter finish as the window moves.
+            if (renderingIndex ?? -1) < next.cursor.chapter { cancelWindow() }
         }
         position = next.cursor
         track = next.track
@@ -381,9 +400,18 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
         pending = nil
     }
 
-    private func refreshPlan() {
-        readAhead?.cancel()
+    @discardableResult
+    func cancelWindow() -> Task<Void, Never>? {
+        let old = readAhead
+        old?.cancel()
         readAhead = nil
+        renderingIndex = nil
+        aheadStatus = nil
+        return old
+    }
+
+    private func refreshPlan() {
+        cancelWindow()
         dropNext()
         if playing && player != nil {
             planNext()
@@ -394,7 +422,7 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
     // Stage the immediate successor even when the current track is fully cached.
     private func planNext() {
         dropNext()
-        guard playing, let book, let cursor = following else { return }
+        guard playing, let book, let cursor = following, window.contains(cursor.chapter) else { return }
         let voice = self.voice, ticket = planID
         preload = Task { [weak self] in
             do {
@@ -415,39 +443,51 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
         pending?.scheduled = next.player.play(atTime: player.deviceCurrentTime + remaining)
     }
 
-    // Never block first play on a chapter download. Keep one book/voice window
-    // alive across normal passage transitions, and discard it on navigation.
-    private func prepareWindow() {
-        guard readAhead == nil, let book, let chapter, playing, cloud else { return }
-        let index = position.chapter, offset = position.passage, voice = self.voice
-        let canContinue = autoNext && sleep != -1 && index + 1 < book.chapters.count
-        let end = canContinue ? index + 1 : index
-        let indices = Array(index...end)
+    // Render sequentially in the background. Only the next player is staged
+    // for immediate handoff; additional chapters remain on disk.
+    func prepareWindow() {
+        guard readAhead == nil, let book, playing, cloud, player != nil,
+              !cache.running, !cache.clearingAll, cache.deleting != book.id else { return }
+        let voice = self.voice
+        let start = position.chapter
         readAhead = Task(priority: .utility) { [weak self] in
-            for i in indices {
+            guard let self, !Task.isCancelled else { return }
+            defer {
+                if !Task.isCancelled {
+                    self.renderingIndex = nil
+                    self.aheadStatus = nil
+                }
+            }
+            var index = start
+            while !Task.isCancelled && self.window.contains(index) {
+                self.renderingIndex = index
+                let part = book.chapters[index]
+                let ready = await SpeechFiles.shared.prepared(book: book.id, chapter: index,
+                                                              voice: voice, count: part.passages.count)
                 if Task.isCancelled { return }
-                let part = book.chapters[i]
-                let existing = await SpeechFiles.shared.prepared(book: book.id, chapter: i, voice: voice, count: part.passages.count)
-                if existing != nil { continue }
-                if i == index && self?.track != nil { continue }
-                if self?.cache.running == true && self?.cache.bookID == book.id && self?.cache.voice == voice { continue }
-                for attempt in 0..<2 {
-                    do {
-                        try Task.checkCancellation()
-                        let first = i == index ? min(offset, chapter.passages.count - 1) : 0
-                        try await AudioCache.render(book, index: i, voice: voice, offset: first) { _ in }
-                        guard !Task.isCancelled, let self else { return }
-                        // Promote a completed track at a passage boundary, never mid-word.
-                        if self.playing && self.following?.chapter == i && self.pending?.scheduled != true &&
-                            (self.player?.duration ?? 0) - (self.player?.currentTime ?? 0) > 2 {
-                            self.planNext()
+                if ready == nil && !(index == self.position.chapter && self.track != nil) {
+                    for attempt in 0..<2 {
+                        do {
+                            try Task.checkCancellation()
+                            let first = index == self.position.chapter ? self.position.passage : 0
+                            try await AudioCache.render(book, index: index, voice: voice, offset: first) { step in
+                                if !Task.isCancelled { self.aheadStatus = book.title + " · " + step }
+                            }
+                            try Task.checkCancellation()
+                            self.cache.didPrepare()
+                            // Promote completed audio only at the next natural boundary.
+                            if self.playing && self.following?.chapter == index && self.pending?.scheduled != true &&
+                                (self.player?.duration ?? 0) - (self.player?.currentTime ?? 0) > 2 {
+                                self.planNext()
+                            }
+                            break
+                        } catch {
+                            if Task.isCancelled || attempt == 1 { return }
+                            try? await Task.sleep(nanoseconds: 1_500_000_000)
                         }
-                        break
-                    } catch {
-                        if Task.isCancelled || attempt == 1 { return }
-                        try? await Task.sleep(nanoseconds: 1_500_000_000)
                     }
                 }
+                index += 1
             }
         }
     }
@@ -475,8 +515,7 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
         tick?.invalidate()
         request?.cancel()
         dropNext()
-        readAhead?.cancel()
-        readAhead = nil
+        cancelWindow()
         endBackgroundTask()
         trackTick?.invalidate()
         trackTick = nil
@@ -564,7 +603,8 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
             cache.replay(position.chapter + 1, book: book.id)
         }
         guard playedFromStart else { return }
-        cache.finished(position.chapter, book: book.id, audio: self, after: readAhead)
+        let writer = renderingIndex == position.chapter ? readAhead : nil
+        cache.finished(position.chapter, book: book.id, audio: self, after: writer)
         playedFromStart = false
     }
 
