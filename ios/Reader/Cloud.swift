@@ -123,7 +123,7 @@ enum Cloud {
 
 actor SpeechFiles {
     static let shared = SpeechFiles()
-    private let folder = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("Narration")
+    nonisolated let folder = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("Narration")
     private var pending: [String: Task<Data, Error>] = [:]
 
     private var staged: [String: URL] = [:]
@@ -133,12 +133,14 @@ actor SpeechFiles {
         try? FileManager.default.removeItem(at: folder)
     }
 
-    func clip(_ text: String, voice: String, staging: URL? = nil) async throws -> URL {
+    func clip(_ text: String, voice: String, owner: CacheOwner, staging: URL? = nil) async throws -> URL {
         let id = Data((voice + "\n" + text).utf8).fingerprint
         let name = id + ".mp3"
-        let cached = folder.appendingPathComponent(name)
+        let cached = folder.appendingPathComponent(owner.fileName(name))
+        let legacy = folder.appendingPathComponent(name)
         if FileManager.default.fileExists(atPath: cached.path) { return cached }
-        let file = (staging ?? folder).appendingPathComponent(name)
+        if FileManager.default.fileExists(atPath: legacy.path) { return legacy }
+        let file = staging?.appendingPathComponent(name) ?? cached
         if FileManager.default.fileExists(atPath: file.path) { return file }
         // Share bytes, not temporary paths, with simultaneous playback.
         let data: Data
@@ -271,7 +273,7 @@ extension SpeechFiles {
         if let track = prepared(book: book.id, chapter: cursor.chapter, voice: voice, count: chapter.passages.count) {
             return .track(track)
         }
-        let file = try await clip(chapter.passages[cursor.passage], voice: voice)
+        let file = try await clip(chapter.passages[cursor.passage], voice: voice, owner: CacheOwner(book: book.id, chapter: cursor.chapter))
         try Task.checkCancellation()
         return .passage(try Self.playbackData(file))
     }

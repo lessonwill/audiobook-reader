@@ -14,6 +14,8 @@ The default device voice uses installed speech resources. Microsoft voices send 
 
 Open Library > Audio cache, pick a book and voice, then select chapters or confirm Cache entire book. Select that voice in reading settings for offline playback. The cache job continues when navigating within the app. Keep the app active while caching. Stop preserves completed chapters; restarting skips those already available for that voice. New chapter tracks use mono AAC at 64 kbps in M4A, roughly 29 MB per hour plus container and index overhead. Existing CAF tracks remain readable. Temporary MP3s for each chapter are removed after assembly or cancellation. Audio in the system caches directory can be purged by iOS. Background audio, remote transport commands, playback speed, chapter navigation and sleep controls are available in the reader.
 
+Audio cache shows file sizes for all voices, including chapter indexes and saved MP3 passages. Choose Select chapters to delete for one or more chapters, or Clear book cache to remove all voices for the book. Stop active manual caching of that book first. Confirming pauses cloud playback of the affected book and keeps text, progress and the other books intact. Playback can generate new audio later. Shared legacy clips count once per book and are preserved for remaining owners.
+
 This edition is text focused. EPUB reads spine content. Kindle import supports unencrypted PalmDOC or uncompressed text, including the main KF8 flow. Image-only pages, DRM and HuffDic are not supported.
 
 Cloud library supports individual books, multiple selection, and serial bulk download. Existing local books are skipped. The original site account retains its existing library.
