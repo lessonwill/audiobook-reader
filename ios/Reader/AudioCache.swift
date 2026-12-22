@@ -15,6 +15,8 @@ final class AudioCache: ObservableObject {
     private let storage = CacheStorage(directory: SpeechFiles.shared.folder, voices: Array(Playback.voices.dropFirst()))
     @Published private(set) var usage: [String: CacheUsage] = [:]
     @Published private(set) var deleting: String?
+    @Published private(set) var clearingAll = false
+    @Published private(set) var totalBytes: Int64?
     @Published var storageError: String?
     private var scan = 0
 
@@ -22,6 +24,9 @@ final class AudioCache: ObservableObject {
         scan += 1
         let current = scan
         do {
+            let bytes = try await storage.totalBytes()
+            guard scan == current && !Task.isCancelled else { return }
+            totalBytes = bytes
             let result = try await storage.usage(library)
             if scan == current && !Task.isCancelled {
                 usage = result
@@ -32,8 +37,28 @@ final class AudioCache: ObservableObject {
         }
     }
 
+    func clearAll(_ audio: Playback) async {
+        guard !clearingAll, deleting == nil else { return }
+        clearingAll = true
+        defer { clearingAll = false }
+        let active = job
+        active?.cancel()
+        if let id = audio.book?.id { await audio.releaseCache(for: id) }
+        await active?.value
+        do {
+            try await storage.removeAll()
+            completed.removeAll()
+            failures.removeAll()
+            bookID = ""
+            await refresh(audio.localBooks)
+        } catch {
+            await refresh(audio.localBooks)
+            storageError = error.localizedDescription
+        }
+    }
+
     func remove(_ audio: Playback, book: String, chapters: Set<Int>?) async {
-        guard deleting == nil, !(running && bookID == book) else { return }
+        guard !clearingAll, deleting == nil, !(running && bookID == book) else { return }
         deleting = book
         defer { deleting = nil }
         await audio.releaseCache(for: book)
@@ -79,7 +104,7 @@ final class AudioCache: ObservableObject {
 
     func start(_ book: Book, voice: String, chapters: Set<Int>) {
         let queue = book.chapters.indices.filter { chapters.contains($0) }
-        guard !running, deleting == nil, !queue.isEmpty else { return }
+        guard !clearingAll, !running, deleting == nil, !queue.isEmpty else { return }
         bookID = book.id
         title = book.title
         self.voice = voice
@@ -115,12 +140,30 @@ final class AudioCache: ObservableObject {
 }
 
 struct AudioCacheLink: View {
+    @State private var confirmClear = false
     @ObservedObject var cache: AudioCache
     @EnvironmentObject var audio: Playback
 
     var body: some View {
         NavigationLink {
             List {
+                Section {
+                    HStack {
+                        Text("Total audio cache")
+                        Spacer()
+                        if let bytes = cache.totalBytes {
+                            Text(CacheUsage.label(bytes)).font(.headline).monospacedDigit()
+                        } else if cache.storageError == nil { ProgressView() }
+                    }
+                    Button(role: .destructive) {
+                        confirmClear = true
+                    } label: {
+                        Label("Clear all audio caches", systemImage: "trash")
+                    }
+                    .disabled((cache.totalBytes ?? 0) == 0 || cache.deleting != nil)
+                } footer: {
+                    Text("Includes all voices and saved audio fragments. Shared files count once.")
+                }
                 if cache.running {
                     Section {
                         Text(cache.title).font(.headline)
@@ -153,7 +196,21 @@ struct AudioCacheLink: View {
                 }
             }
             .navigationTitle("Audio cache")
-            .task(id: cache.running) { await cache.refresh(audio.localBooks) }
+            .disabled(cache.clearingAll)
+            .overlay {
+                if cache.clearingAll {
+                    ProgressView("Clearing audio...").padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+                }
+            }
+            .confirmationDialog("Clear \(CacheUsage.label(cache.totalBytes ?? 0)) of audio for all books?", isPresented: $confirmClear, titleVisibility: .visible) {
+                Button("Clear all audio caches", role: .destructive) {
+                    Task { await cache.clearAll(audio) }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Stops caching and cloud playback. Removes all voices and offline audio. Books, reading positions and your account stay on this device.")
+            }
+            .task(id: cache.running) { if !cache.clearingAll { await cache.refresh(audio.localBooks) } }
             .refreshable { await cache.refresh(audio.localBooks) }
         } label: {
             Label("Audio cache", systemImage: "arrow.down.circle.fill")
@@ -282,7 +339,7 @@ private struct BookCacheView: View {
         }
         .navigationTitle("Audio cache")
         .navigationBarTitleDisplayMode(.inline)
-        .disabled(cache.deleting != nil)
+        .disabled(cache.clearingAll || cache.deleting != nil)
         .overlay {
             if cache.deleting == entry.id {
                 ProgressView("Deleting audio...").padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))

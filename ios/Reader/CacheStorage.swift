@@ -33,30 +33,67 @@ actor CacheStorage {
         let url: URL
         let size: Int64
         let owners: Set<CacheOwner>
+        var node: UInt64? = nil
+    }
+
+    private func isHash(_ value: Substring) -> Bool {
+        value.count == 64 && value.allSatisfy { $0.isHexDigit }
+    }
+
+    // Include orphaned narration after a book was removed. Never recurse into
+    // directories or remove unrecognized files, even inside the cache folder.
+    private func cacheFiles() throws -> [Entry] {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: directory.path) else { return [] }
+        let urls = try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        var entries: [Entry] = []
+        for url in urls {
+            try Task.checkCancellation()
+            let name = url.lastPathComponent
+            var owners = Set<CacheOwner>()
+            if !(name.hasSuffix(".mp3") && isHash(name.dropLast(4))) {
+                let fields = name.split(separator: "-", maxSplits: 2, omittingEmptySubsequences: false)
+                guard fields.count == 3, isHash(fields[0]), let index = Int(fields[1]), index >= 0 else { continue }
+                let suffix = fields[2]
+                let track = [".m4a", ".caf", ".m4a.json", ".caf.json"].contains(where: suffix.hasSuffix)
+                guard track || (suffix.hasSuffix(".mp3") && isHash(suffix.dropLast(4))) else { continue }
+                owners.insert(CacheOwner(book: String(fields[0]), chapter: index))
+            }
+            guard let attr = try? fm.attributesOfItem(atPath: url.path),
+                  attr[.type] as? FileAttributeType == .typeRegular,
+                  let size = attr[.size] as? NSNumber else { continue }
+            entries.append(Entry(url: url, size: size.int64Value, owners: owners,
+                                 node: (attr[.systemFileNumber] as? NSNumber)?.uint64Value))
+        }
+        return entries
+    }
+
+    // Count shared MP3s and hard links just once, even across different books.
+    func totalBytes() throws -> Int64 {
+        var seen = Set<UInt64>()
+        var bytes: Int64 = 0
+        for file in try cacheFiles() {
+            if let node = file.node, !seen.insert(node).inserted { continue }
+            bytes += file.size
+        }
+        return bytes
+    }
+
+    func removeAll() throws {
+        for file in try cacheFiles() {
+            try FileManager.default.removeItem(at: file.url)
+        }
     }
 
     private func inventory(_ library: [String: URL]) throws -> [Entry] {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: directory.path) else { return [] }
-        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
-        let files = try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys))
         var entries: [Entry] = []
         var legacy: [String: Int64] = [:]
-        for url in files {
-            try Task.checkCancellation()
-            guard let meta = try? url.resourceValues(forKeys: keys),
-                  meta.isRegularFile == true, meta.isSymbolicLink != true, let length = meta.fileSize else { continue }
-            let name = url.lastPathComponent
-            if name.hasSuffix(".mp3") && name.count == 68 {
-                legacy[name] = Int64(length)
-                continue
+        for file in try cacheFiles() {
+            if let owner = file.owners.first {
+                if library[owner.book] != nil { entries.append(file) }
+            } else {
+                legacy[file.url.lastPathComponent] = file.size
             }
-            let fields = name.split(separator: "-", maxSplits: 2, omittingEmptySubsequences: false)
-            guard fields.count == 3, let index = Int(fields[1]), index >= 0 else { continue }
-            let id = String(fields[0])
-            guard library[id] != nil,
-                  [".m4a", ".caf", ".m4a.json", ".caf.json", ".mp3"].contains(where: name.hasSuffix) else { continue }
-            entries.append(Entry(url: url, size: Int64(length), owners: [CacheOwner(book: id, chapter: index)]))
         }
 
         // Build 3 used a shared voice + text hash for MP3s. Reconstruct ownership
