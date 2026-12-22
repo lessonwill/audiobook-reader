@@ -52,6 +52,7 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
     private var interrupted = false
     private var deadline: Date?
     private var generation = 0
+    private var playedFromStart = true
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
 
     var chapter: Chapter? { book?.chapters[position.chapter] }
@@ -62,6 +63,7 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
         if let data = defaults.data(forKey: "shelf"), let entries = try? JSONDecoder().decode([ShelfEntry].self, from: data) {
             shelf = entries
         }
+        cache.cleanIfNeeded(self)
         if let saved = defaults.string(forKey: "voice"), Self.voices.contains(saved) { voice = saved }
         if defaults.double(forKey: "rate") > 0 { rate = defaults.double(forKey: "rate") }
         if let saved = defaults.object(forKey: "autoNext") as? Bool { autoNext = saved }
@@ -131,6 +133,7 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
            next.chapters.indices.contains(p.chapter), next.chapters[p.chapter].passages.indices.contains(p.passage) {
             position = p
         }
+        playedFromStart = position.playedFromStart ?? (position.passage == 0 && position.seconds == 0)
         updateMetadata()
         warmConnection()
     }
@@ -177,7 +180,15 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
         }.value
     }
 
+    func protectedChapters(for id: String) -> Set<Int> {
+        guard book?.id == id, playing || player != nil || spoken != nil || buffering else { return [] }
+        var protected: Set<Int> = [position.chapter]
+        if autoNext && sleep != -1 { protected.insert(position.chapter + 1) }
+        return protected
+    }
+
     func delete(_ item: ShelfEntry) {
+        cache.forget(item.id)
         if cache.running && cache.bookID == item.id { cache.stop() }
         if book?.id == item.id {
             reset()
@@ -193,6 +204,7 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
     @objc func save() {
         guard let book else { return }
         var saved = position
+        saved.playedFromStart = playedFromStart
         if let player {
             if let track {
                 saved.passage = track.passage(at: player.currentTime)
@@ -237,6 +249,10 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
         guard !playing, let chapter, !cache.clearingAll, cache.deleting != book?.id else { return }
         do {
             try activate()
+            if player == nil && spoken == nil && position.passage == 0 && position.seconds == 0 {
+                playedFromStart = true
+            }
+            if let book { cache.replay(position.chapter, book: book.id) }
             playing = true
             startTimer()
             if let player {
@@ -305,6 +321,7 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
     private func begin(_ next: NextAudio) throws {
         let crossed = position.chapter != next.cursor.chapter
         if crossed {
+            playedFromStart = true
             readAhead?.cancel()
             readAhead = nil
         }
@@ -483,9 +500,13 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
         play()
     }
 
-    func jump(chapter: Int, passage: Int = 0, start: Bool? = nil) {
+    func jump(chapter: Int, passage: Int = 0, start: Bool? = nil, automatic: Bool = false) {
         guard let book, book.chapters.indices.contains(chapter),
               book.chapters[chapter].passages.indices.contains(passage) else { return }
+        if !automatic {
+            if chapter != position.chapter || passage == 0 { playedFromStart = passage == 0 }
+            else if passage > position.passage { playedFromStart = false }
+        }
         let resume = start ?? playing
         if chapter == position.chapter, let track, let player {
             position = Position(chapter: chapter, passage: passage)
@@ -506,6 +527,8 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
 
     private func seek(to time: Double) {
         guard let player else { return }
+        if time <= 0 && (track != nil || position.passage == 0) { playedFromStart = true }
+        else if time > player.currentTime + 0.25 { playedFromStart = false }
         player.currentTime = max(0, min(time, player.duration))
         planNext()
         followTrack()
@@ -534,11 +557,22 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
         } else { jump(chapter: 0) }
     }
 
+    private func recordEnding() {
+        guard playing, let book, let chapter,
+              track != nil || position.passage == chapter.passages.count - 1 else { return }
+        if autoNext && sleep != -1 && position.chapter + 1 < book.chapters.count {
+            cache.replay(position.chapter + 1, book: book.id)
+        }
+        guard playedFromStart else { return }
+        cache.finished(position.chapter, book: book.id, audio: self, after: readAhead)
+        playedFromStart = false
+    }
+
     private func advance() {
         guard playing, let chapter, let book else { return }
         if track != nil { position.passage = chapter.passages.count - 1 }
         if position.passage + 1 < chapter.passages.count {
-            move(1)
+            jump(chapter: position.chapter, passage: position.passage + 1, automatic: true)
         } else if autoNext && sleep != -1 && position.chapter + 1 < book.chapters.count {
             changeChapter(1)
         } else {
@@ -556,6 +590,7 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
         Task { @MainActor [weak self, weak audio] in
             guard let self, let audio, self.player === audio else { return }
             guard success else { self.fail(ReaderIssue("Playback was interrupted.")); return }
+            self.recordEnding()
             if self.playing, let queued = self.pending, queued.cursor == self.following {
                 self.pending = nil
                 do {
@@ -578,6 +613,7 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
         Task { @MainActor [weak self, weak utterance] in
             guard let self, let utterance, self.spoken === utterance else { return }
+            self.recordEnding()
             self.advance()
         }
     }

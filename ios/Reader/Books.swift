@@ -23,6 +23,7 @@ struct Position: Codable, Equatable {
     var chapter = 0
     var passage = 0
     var seconds = 0.0
+    var playedFromStart: Bool?
 }
 
 extension Data {

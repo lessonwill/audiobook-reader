@@ -20,6 +20,78 @@ final class AudioCache: ObservableObject {
     @Published var storageError: String?
     private var scan = 0
 
+    private static let historyKey = "cache.finishedChapters"
+    private var history = UserDefaults.standard.data(forKey: AudioCache.historyKey)
+        .flatMap { try? JSONDecoder().decode(FinishedChapters.self, from: $0) } ?? FinishedChapters()
+    private var cleanup: Task<Void, Never>?
+    @Published private(set) var cleanupRevision = 0
+    @Published var automatic = UserDefaults.standard.bool(forKey: "cache.automatic") {
+        didSet {
+            UserDefaults.standard.set(automatic, forKey: "cache.automatic")
+            if !automatic {
+                cleanup?.cancel()
+                history = FinishedChapters()
+                saveHistory()
+            }
+        }
+    }
+    @Published var keep = UserDefaults.standard.object(forKey: "cache.keep") as? Int ?? 3 {
+        didSet { UserDefaults.standard.set(keep, forKey: "cache.keep") }
+    }
+
+    private func saveHistory() {
+        UserDefaults.standard.set(try? JSONEncoder().encode(history), forKey: Self.historyKey)
+    }
+
+    func forget(_ book: String, chapters: Set<Int>? = nil) {
+        cleanup?.cancel()
+        history.forget(book, chapters: chapters)
+        saveHistory()
+    }
+
+    func replay(_ chapter: Int, book: String) {
+        guard history.contains(chapter, in: book) else { return }
+        forget(book, chapters: [chapter])
+    }
+
+    func finished(_ chapter: Int, book: String, audio: Playback, after writer: Task<Void, Never>?) {
+        guard automatic else { return }
+        history.finish(chapter, in: book)
+        saveHistory()
+        cleanIfNeeded(audio, after: writer)
+    }
+
+    func cleanIfNeeded(_ audio: Playback, after writer: Task<Void, Never>? = nil) {
+        cleanup?.cancel()
+        guard automatic, !clearingAll, deleting == nil, !running else { return }
+        cleanup = Task { [weak self, weak audio] in
+            // Let the player finish its handoff and drain cancelled prefetch writes.
+            await writer?.value
+            guard let self, let audio, !Task.isCancelled else { return }
+            let candidates = self.history.candidates(keeping: self.keep)
+            var changed = false
+            do {
+                for (id, chapters) in candidates {
+                    try Task.checkCancellation()
+                    let targets = chapters.subtracting(audio.protectedChapters(for: id))
+                    if targets.isEmpty { continue }
+                    try await self.storage.remove(audio.localBooks, book: id, chapters: targets)
+                    try Task.checkCancellation()
+                    self.history.forget(id, chapters: targets)
+                    self.saveHistory()
+                    if self.bookID == id { self.completed.subtract(targets) }
+                    changed = true
+                }
+                if changed {
+                    self.cleanupRevision += 1
+                    await self.refresh(audio.localBooks)
+                }
+            } catch {
+                if !Task.isCancelled { self.storageError = error.localizedDescription }
+            }
+        }
+    }
+
     func refresh(_ library: [String: URL]) async {
         scan += 1
         let current = scan
@@ -39,6 +111,7 @@ final class AudioCache: ObservableObject {
 
     func clearAll(_ audio: Playback) async {
         guard !clearingAll, deleting == nil else { return }
+        cleanup?.cancel()
         clearingAll = true
         defer { clearingAll = false }
         let active = job
@@ -47,6 +120,8 @@ final class AudioCache: ObservableObject {
         await active?.value
         do {
             try await storage.removeAll()
+            history = FinishedChapters()
+            saveHistory()
             completed.removeAll()
             failures.removeAll()
             bookID = ""
@@ -59,11 +134,13 @@ final class AudioCache: ObservableObject {
 
     func remove(_ audio: Playback, book: String, chapters: Set<Int>?) async {
         guard !clearingAll, deleting == nil, !(running && bookID == book) else { return }
+        cleanup?.cancel()
         deleting = book
         defer { deleting = nil }
         await audio.releaseCache(for: book)
         do {
             try await storage.remove(audio.localBooks, book: book, chapters: chapters)
+            forget(book, chapters: chapters)
             if bookID == book {
                 completed.removeAll()
                 failures.removeAll()
@@ -102,9 +179,10 @@ final class AudioCache: ObservableObject {
         step = "Stopping..."
     }
 
-    func start(_ book: Book, voice: String, chapters: Set<Int>) {
+    func start(_ book: Book, voice: String, chapters: Set<Int>, audio: Playback) {
         let queue = book.chapters.indices.filter { chapters.contains($0) }
         guard !clearingAll, !running, deleting == nil, !queue.isEmpty else { return }
+        forget(book.id, chapters: Set(queue))
         bookID = book.id
         title = book.title
         self.voice = voice
@@ -113,10 +191,11 @@ final class AudioCache: ObservableObject {
         failures = [:]
         running = true
         step = "Preparing..."
-        job = Task {
+        job = Task { [weak audio] in
             defer {
                 running = false
                 job = nil
+                if let audio { cleanIfNeeded(audio) }
             }
             let speech = SpeechFiles.shared
             for index in queue {
@@ -164,6 +243,24 @@ struct AudioCacheLink: View {
                 } footer: {
                     Text("Includes all voices and saved audio fragments. Shared files count once.")
                 }
+                Section {
+                    Toggle("Remove finished chapters", isOn: $cache.automatic)
+                    if cache.automatic {
+                        Picker("Keep per book", selection: $cache.keep) {
+                            Text("None").tag(0)
+                            ForEach(Array(1...10) + [15, 20, 30, 50, 100], id: \.self) { count in
+                                Text("\(count) recent").tag(count)
+                            }
+                        }
+                    }
+                } header: {
+                    Text("Automatic cleanup")
+                } footer: {
+                    Text("Only chapters played through while enabled count. Older finished chapters lose all cached voices. Books and progress are kept.")
+                }
+                .onChange(of: cache.automatic) { _ in cache.cleanIfNeeded(audio) }
+                .onChange(of: cache.keep) { _ in cache.cleanIfNeeded(audio) }
+
                 if cache.running {
                     Section {
                         Text(cache.title).font(.headline)
@@ -377,6 +474,12 @@ private struct BookCacheView: View {
             ready = cached
             loading = false
         }
+        .task(id: cache.cleanupRevision) {
+            guard cache.cleanupRevision > 0, let book, !voice.isEmpty else { return }
+            let current = voice
+            let result = await SpeechFiles.shared.cachedChapters(book: book, voice: current)
+            if current == voice && !Task.isCancelled { ready = result }
+        }
         .onChange(of: cache.completed) { chapters in
             if matching { ready.formUnion(chapters) }
         }
@@ -395,6 +498,6 @@ private struct BookCacheView: View {
 
     private func begin(_ book: Book, indexes: Set<Int>) {
         selected = []
-        cache.start(book, voice: voice, chapters: indexes.intersection(missing))
+        cache.start(book, voice: voice, chapters: indexes.intersection(missing), audio: audio)
     }
 }
