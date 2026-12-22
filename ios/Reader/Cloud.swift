@@ -25,6 +25,14 @@ enum Cloud {
         return URLSession(configuration: config)
     }()
     static let speechSession = URLSession(configuration: .ephemeral)
+    static let wifiSession: URLSession = {
+        // Enforce the restriction even before the path monitor reports a change.
+        let config = URLSessionConfiguration.ephemeral
+        config.allowsCellularAccess = false
+        config.allowsExpensiveNetworkAccess = false
+        config.waitsForConnectivity = false
+        return URLSession(configuration: config)
+    }()
 
     static func savedUser() async throws -> String? {
         guard HTTPCookieStorage.shared.cookies(for: site)?.contains(where: { $0.name == "ab_session" }) == true else {
@@ -121,10 +129,27 @@ enum Cloud {
     }
 }
 
+enum SpeechAccess: Hashable {
+    case onDemand, automatic, wifiOnly, cachedOnly
+
+    var session: URLSession? {
+        switch self {
+        case .onDemand, .automatic: return Cloud.speechSession
+        case .wifiOnly: return Cloud.wifiSession
+        case .cachedOnly: return nil
+        }
+    }
+}
+
 actor SpeechFiles {
     static let shared = SpeechFiles()
     nonisolated let folder = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("Narration")
-    private var pending: [String: Task<Data, Error>] = [:]
+    // Cancelling a prefetch must never cancel playback or a manual download.
+    private struct Download: Hashable {
+        let id: String
+        let access: SpeechAccess
+    }
+    private var pending: [Download: Task<Data, Error>] = [:]
 
     private var staged: [String: URL] = [:]
 
@@ -133,7 +158,8 @@ actor SpeechFiles {
         try? FileManager.default.removeItem(at: folder)
     }
 
-    func clip(_ text: String, voice: String, owner: CacheOwner, staging: URL? = nil) async throws -> URL {
+    func clip(_ text: String, voice: String, owner: CacheOwner, staging: URL? = nil,
+              access: SpeechAccess = .onDemand) async throws -> URL {
         let id = Data((voice + "\n" + text).utf8).fingerprint
         let name = id + ".mp3"
         let cached = folder.appendingPathComponent(owner.fileName(name))
@@ -147,7 +173,7 @@ actor SpeechFiles {
         if let existing = staged[id], let buffered = try? Data(contentsOf: existing) {
             data = buffered
         } else {
-            data = try await audioData(id: id, text: text, voice: voice)
+            data = try await audioData(id: id, text: text, voice: voice, access: access)
         }
         try Task.checkCancellation()
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -156,21 +182,30 @@ actor SpeechFiles {
         return file
     }
 
-    private func audioData(id: String, text: String, voice: String) async throws -> Data {
-        if let task = pending[id] { return try await task.value }
+    private func audioData(id: String, text: String, voice: String, access: SpeechAccess) async throws -> Data {
+        try Task.checkCancellation()
+        guard let session = access.session else { throw URLError(.notConnectedToInternet) }
+        let key = Download(id: id, access: access)
+        if let task = pending[key], !task.isCancelled { return try await task.value }
         let task = Task<Data, Error> {
+            try Task.checkCancellation()
             var components = URLComponents(url: Cloud.site.appendingPathComponent("api/tts"), resolvingAgainstBaseURL: false)!
             components.queryItems = [URLQueryItem(name: "text", value: text), URLQueryItem(name: "zh", value: voice), URLQueryItem(name: "en", value: voice)]
             guard let url = components.url else { throw Importer.invalid }
-            let (audio, response) = try await Cloud.speechSession.data(from: url)
+            let (audio, response) = try await session.data(from: url)
             guard (response as? HTTPURLResponse)?.statusCode == 200, response.mimeType == "audio/mpeg", audio.count > 96 else {
                 throw ReaderIssue("Speech unavailable. Retry or use the device voice.")
             }
             return audio
         }
-        pending[id] = task
-        defer { pending[id] = nil }
-        return try await task.value
+        pending[key] = task
+        defer { if pending[key] == task { pending[key] = nil } }
+        if access == .onDemand { return try await task.value }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 }
 
@@ -268,12 +303,14 @@ extension SpeechFiles {
         return result
     }
 
-    func playback(book: Book, at cursor: Position, voice: String) async throws -> PlaybackSource {
+    func playback(book: Book, at cursor: Position, voice: String,
+                  access: SpeechAccess = .onDemand) async throws -> PlaybackSource {
         let chapter = book.chapters[cursor.chapter]
         if let track = prepared(book: book.id, chapter: cursor.chapter, voice: voice, count: chapter.passages.count) {
             return .track(track)
         }
-        let file = try await clip(chapter.passages[cursor.passage], voice: voice, owner: CacheOwner(book: book.id, chapter: cursor.chapter))
+        let file = try await clip(chapter.passages[cursor.passage], voice: voice,
+                                  owner: CacheOwner(book: book.id, chapter: cursor.chapter), access: access)
         try Task.checkCancellation()
         return .passage(try Self.playbackData(file))
     }
