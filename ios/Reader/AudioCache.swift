@@ -156,7 +156,7 @@ final class AudioCache: ObservableObject {
     }
 
     static func render(_ book: Book, index: Int, voice: String, offset: Int = 0,
-                       progress: (String) -> Void) async throws {
+                       access: SpeechAccess = .onDemand, progress: (String) -> Void) async throws {
         let speech = SpeechFiles.shared
         let passages = book.chapters[index].passages
         let staging = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -167,7 +167,8 @@ final class AudioCache: ObservableObject {
         for i in Array(offset..<passages.count) + Array(0..<offset) {
             try Task.checkCancellation()
             progress("Chapter \(index + 1) · Passage \(done + 1) of \(passages.count)")
-            files[i] = try await speech.clip(passages[i], voice: voice, owner: CacheOwner(book: book.id, chapter: index), staging: staging)
+            files[i] = try await speech.clip(passages[i], voice: voice, owner: CacheOwner(book: book.id, chapter: index),
+                                             staging: staging, access: access)
             done += 1
         }
         try Task.checkCancellation()
@@ -259,13 +260,17 @@ struct AudioCacheLink: View {
                             }
                         }
                     }
-                    if let status = audio.aheadStatus {
+                    Toggle("Wi-Fi only", isOn: $audio.wifiOnly)
+                    if audio.wifiOnly && !audio.wifiAvailable && audio.cloud {
+                        Label("Waiting for Wi-Fi", systemImage: "wifi.slash")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    } else if let status = audio.aheadStatus {
                         Text(status).font(.footnote).foregroundStyle(.secondary)
                     }
                 } header: {
                     Text("Automatic prefetch")
                 } footer: {
-                    Text("The current chapter is always prepared during cloud playback. With Play next chapter on, upcoming chapters are cached in order unless sleep is set to chapter end. Uses data and storage.")
+                    Text("Wi-Fi only covers automatic downloads for the current and upcoming chapters. Playing uncached audio and manual downloads can use cellular data. Upcoming chapters require Play next chapter and no chapter-end sleep timer.")
                 }
 
                 Section {

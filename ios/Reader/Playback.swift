@@ -1,5 +1,6 @@
 import AVFoundation
 import MediaPlayer
+import Network
 import SwiftUI
 
 struct ShelfEntry: Codable, Identifiable {
@@ -38,6 +39,13 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
             if oldValue != aheadCount { refreshPlan() }
         }
     }
+    @Published var wifiOnly = UserDefaults.standard.object(forKey: "cache.wifiOnly") as? Bool ?? true {
+        didSet {
+            defaults.set(wifiOnly, forKey: "cache.wifiOnly")
+            if oldValue != wifiOnly { refreshNetwork() }
+        }
+    }
+    @Published private(set) var wifiAvailable = false
     @Published private(set) var aheadStatus: String?
     @Published var importing = false
 
@@ -51,6 +59,8 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
     private var track: ChapterAudio?
     private var trackTick: Timer?
     private var request: Task<Void, Never>?
+    private let network = NWPathMonitor()
+    private var warmup: Task<Void, Never>?
     private var preload: Task<Void, Never>?
     private var readAhead: Task<Void, Never>?
     private var renderingIndex: Int?
@@ -81,6 +91,16 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
         if let saved = defaults.string(forKey: "voice"), Self.voices.contains(saved) { voice = saved }
         if defaults.double(forKey: "rate") > 0 { rate = defaults.double(forKey: "rate") }
         if let saved = defaults.object(forKey: "autoNext") as? Bool { autoNext = saved }
+        network.pathUpdateHandler = { [weak self] path in
+            let available = path.status == .satisfied && path.usesInterfaceType(.wifi)
+                && !path.usesInterfaceType(.cellular) && !path.isExpensive
+            Task { @MainActor [weak self] in
+                guard let self, self.wifiAvailable != available else { return }
+                self.wifiAvailable = available
+                if self.wifiOnly { self.refreshNetwork() }
+            }
+        }
+        network.start(queue: .main)
         speech.delegate = self
         speech.usesApplicationAudioSession = true
         let notifications = NotificationCenter.default
@@ -104,6 +124,8 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
             command.addTarget { [weak self] _ in Task { @MainActor in self?.skip(amount) }; return .success }
         }
     }
+
+    deinit { network.cancel() }
 
     private func path(_ id: String) -> URL { root.appendingPathComponent(id + ".json") }
 
@@ -152,18 +174,33 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
         warmConnection()
     }
 
+    private var prefetchAccess: SpeechAccess {
+        guard wifiOnly else { return .automatic }
+        return wifiAvailable ? .wifiOnly : .cachedOnly
+    }
+
+    private func refreshNetwork() {
+        warmup?.cancel()
+        cancelWindow()
+        guard playing, cloud, player != nil else { return }
+        // Keep an already staged handoff, including one scheduled on the device clock.
+        if pending == nil { planNext() }
+        prepareWindow()
+    }
+
     private func warmConnection() {
-        guard cloud, let book else { return }
+        warmup?.cancel()
+        guard cloud, let book, let session = prefetchAccess.session else { return }
         let cursor = position, voice = self.voice
-        Task {
+        warmup = Task {
             // Open the TLS connection without uploading text before the user taps Play.
             let ready = await SpeechFiles.shared.prepared(book: book.id, chapter: cursor.chapter,
                                                         voice: voice, count: book.chapters[cursor.chapter].passages.count)
-            if ready == nil {
+            if ready == nil && !Task.isCancelled {
                 var request = URLRequest(url: Cloud.site.appendingPathComponent("api/voices"))
                 request.httpMethod = "HEAD"
                 request.timeoutInterval = 4
-                _ = try? await Cloud.speechSession.data(for: request)
+                _ = try? await session.data(for: request)
             }
         }
     }
@@ -423,10 +460,10 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
     private func planNext() {
         dropNext()
         guard playing, let book, let cursor = following, window.contains(cursor.chapter) else { return }
-        let voice = self.voice, ticket = planID
+        let voice = self.voice, ticket = planID, access = prefetchAccess
         preload = Task { [weak self] in
             do {
-                let source = try await SpeechFiles.shared.playback(book: book, at: cursor, voice: voice)
+                let source = try await SpeechFiles.shared.playback(book: book, at: cursor, voice: voice, access: access)
                 guard let self, self.planID == ticket, self.playing, !Task.isCancelled else { return }
                 self.pending = try self.makeAudio(source, at: cursor)
                 self.scheduleHandoff()
@@ -446,7 +483,8 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
     // Render sequentially in the background. Only the next player is staged
     // for immediate handoff; additional chapters remain on disk.
     func prepareWindow() {
-        guard readAhead == nil, let book, playing, cloud, player != nil,
+        let access = prefetchAccess
+        guard access != .cachedOnly, readAhead == nil, let book, playing, cloud, player != nil,
               !cache.running, !cache.clearingAll, cache.deleting != book.id else { return }
         let voice = self.voice
         let start = position.chapter
@@ -470,7 +508,7 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
                         do {
                             try Task.checkCancellation()
                             let first = index == self.position.chapter ? self.position.passage : 0
-                            try await AudioCache.render(book, index: index, voice: voice, offset: first) { step in
+                            try await AudioCache.render(book, index: index, voice: voice, offset: first, access: access) { step in
                                 if !Task.isCancelled { self.aheadStatus = book.title + " · " + step }
                             }
                             try Task.checkCancellation()
