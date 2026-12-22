@@ -124,15 +124,39 @@ enum Cloud {
 actor SpeechFiles {
     static let shared = SpeechFiles()
     private let folder = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("Narration")
-    private var pending: [String: Task<URL, Error>] = [:]
+    private var pending: [String: Task<Data, Error>] = [:]
 
-    func clip(_ text: String, voice: String) async throws -> URL {
+    private var staged: [String: URL] = [:]
+
+    func discardStaging(_ folder: URL) {
+        staged = staged.filter { $0.value.deletingLastPathComponent().path != folder.path }
+        try? FileManager.default.removeItem(at: folder)
+    }
+
+    func clip(_ text: String, voice: String, staging: URL? = nil) async throws -> URL {
         let id = Data((voice + "\n" + text).utf8).fingerprint
-        let file = folder.appendingPathComponent(id + ".mp3")
+        let name = id + ".mp3"
+        let cached = folder.appendingPathComponent(name)
+        if FileManager.default.fileExists(atPath: cached.path) { return cached }
+        let file = (staging ?? folder).appendingPathComponent(name)
         if FileManager.default.fileExists(atPath: file.path) { return file }
+        // Share bytes, not temporary paths, with simultaneous playback.
+        let data: Data
+        if let existing = staged[id], let buffered = try? Data(contentsOf: existing) {
+            data = buffered
+        } else {
+            data = try await audioData(id: id, text: text, voice: voice)
+        }
+        try Task.checkCancellation()
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        if staging != nil { staged[id] = file }
+        return file
+    }
+
+    private func audioData(id: String, text: String, voice: String) async throws -> Data {
         if let task = pending[id] { return try await task.value }
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let task = Task<URL, Error> {
+        let task = Task<Data, Error> {
             var components = URLComponents(url: Cloud.site.appendingPathComponent("api/tts"), resolvingAgainstBaseURL: false)!
             components.queryItems = [URLQueryItem(name: "text", value: text), URLQueryItem(name: "zh", value: voice), URLQueryItem(name: "en", value: voice)]
             guard let url = components.url else { throw Importer.invalid }
@@ -140,8 +164,7 @@ actor SpeechFiles {
             guard (response as? HTTPURLResponse)?.statusCode == 200, response.mimeType == "audio/mpeg", audio.count > 96 else {
                 throw ReaderIssue("Speech unavailable. Retry or use the device voice.")
             }
-            try audio.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-            return file
+            return audio
         }
         pending[id] = task
         defer { pending[id] = nil }
@@ -166,57 +189,135 @@ struct ChapterAudio {
 
 extension SpeechFiles {
     private func trackURL(book: String, chapter: Int, voice: String) -> URL {
-        folder.appendingPathComponent("\(book)-\(chapter)-\(voice).caf")
+        folder.appendingPathComponent("\(book)-\(chapter)-\(voice).m4a")
     }
 
     func prepared(book: String, chapter: Int, voice: String, count: Int) -> ChapterAudio? {
-        let url = trackURL(book: book, chapter: chapter, voice: voice)
-        guard FileManager.default.fileExists(atPath: url.path),
-              let data = try? Data(contentsOf: url.appendingPathExtension("json")),
-              let starts = try? JSONDecoder().decode([Double].self, from: data),
-              starts.count == count, !starts.isEmpty else { return nil }
-        return ChapterAudio(file: url, starts: starts)
+        let current = trackURL(book: book, chapter: chapter, voice: voice)
+        let legacy = current.deletingPathExtension().appendingPathExtension("caf")
+        for url in [current, legacy] {
+            guard FileManager.default.fileExists(atPath: url.path),
+                  let data = try? Data(contentsOf: url.appendingPathExtension("json")),
+                  let starts = try? JSONDecoder().decode([Double].self, from: data),
+                  starts.count == count, !starts.isEmpty else { continue }
+            return ChapterAudio(file: url, starts: starts)
+        }
+        return nil
     }
 
-    func assemble(book: String, chapter: Int, voice: String, files: [URL]) throws {
+    func cachedChapters(book: Book, voice: String) -> Set<Int> {
+        var result = Set<Int>()
+        for i in book.chapters.indices {
+            if Task.isCancelled { break }
+            if prepared(book: book.id, chapter: i, voice: voice, count: book.chapters[i].passages.count) != nil {
+                result.insert(i)
+            }
+        }
+        return result
+    }
+
+    private nonisolated static func trimmedAudio(_ file: URL) throws -> AVAudioPCMBuffer {
+        let rate = 24000.0
+        let input = try AVAudioFile(forReading: file)
+        guard input.processingFormat.sampleRate == rate, input.processingFormat.channelCount == 1,
+              input.length > 0, input.length < 24000 * 240,
+              let buffer = AVAudioPCMBuffer(pcmFormat: input.processingFormat, frameCapacity: AVAudioFrameCount(input.length))
+        else { throw ReaderIssue("Unexpected voice format.") }
+        try input.read(into: buffer)
+        guard let samples = buffer.floatChannelData?[0] else { throw Importer.invalid }
+        let total = Int(buffer.frameLength)
+        var first = 0, last = total
+        while first < last && abs(samples[first]) < 0.001 { first += 1 }
+        while last > first && abs(samples[last - 1]) < 0.001 { last -= 1 }
+        guard last > first else { throw ReaderIssue("Empty speech response.") }
+        first = max(0, first - 1200)
+        last = min(total, last + 2400)
+        let frames = last - first
+        if first > 0 { memmove(samples, samples.advanced(by: first), frames * MemoryLayout<Float>.size) }
+        buffer.frameLength = AVAudioFrameCount(frames)
+        return buffer
+    }
+
+    // A short, trimmed PCM clip is held in memory only for immediate playback.
+    private nonisolated static func playbackData(_ file: URL) throws -> Data {
+        let buffer = try trimmedAudio(file)
+        let frames = Int(buffer.frameLength)
+        var result = Data(capacity: 44 + frames * 2)
+        func u32(_ value: Int) {
+            var word = UInt32(value).littleEndian
+            withUnsafeBytes(of: &word) { result.append(contentsOf: $0) }
+        }
+        result.append(contentsOf: "RIFF".utf8)
+        u32(36 + frames * 2)
+        result.append(contentsOf: "WAVEfmt ".utf8)
+        u32(16)
+        u32(0x00010001)
+        u32(24000)
+        u32(48000)
+        u32(0x00100002)
+        result.append(contentsOf: "data".utf8)
+        u32(frames * 2)
+        guard let samples = buffer.floatChannelData?[0] else { throw Importer.invalid }
+        var pcm = [Int16](repeating: 0, count: frames)
+        for i in 0..<frames {
+            pcm[i] = Int16(clamping: Int((samples[i] * 32768).rounded())).littleEndian
+        }
+        pcm.withUnsafeBytes { result.append(contentsOf: $0) }
+        return result
+    }
+
+    func playback(book: Book, at cursor: Position, voice: String) async throws -> PlaybackSource {
+        let chapter = book.chapters[cursor.chapter]
+        if let track = prepared(book: book.id, chapter: cursor.chapter, voice: voice, count: chapter.passages.count) {
+            return .track(track)
+        }
+        let file = try await clip(chapter.passages[cursor.passage], voice: voice)
+        try Task.checkCancellation()
+        return .passage(try Self.playbackData(file))
+    }
+
+    func assemble(book: String, chapter: Int, voice: String, files: [URL]) async throws {
         let destination = trackURL(book: book, chapter: chapter, voice: voice)
         guard !files.isEmpty else { throw Importer.invalid }
-        let temporary = folder.appendingPathComponent(UUID().uuidString + ".caf")
+        if prepared(book: book, chapter: chapter, voice: voice, count: files.count) != nil { return }
+        let task = Task.detached(priority: .utility) {
+            try Self.encode(destination: destination, files: files)
+        }
+        try await withTaskCancellationHandler(operation: { try await task.value }, onCancel: { task.cancel() })
+    }
+
+    private nonisolated static func encode(destination: URL, files: [URL]) throws {
+        let folder = destination.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let temporary = folder.appendingPathComponent(UUID().uuidString + ".m4a")
         defer { try? FileManager.default.removeItem(at: temporary) }
         var starts: [Double] = []
         let rate = 24000.0
+        var writtenFrames: Int64 = 0
         let settings: [String: Any] = [
-            AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: rate,
-            AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 16,
-            AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false
+            AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: rate,
+            AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: 64_000
         ]
         // Stream one decoded passage at a time, never the entire book in RAM.
         do {
             let output = try AVAudioFile(forWriting: temporary, settings: settings)
             for file in files {
                 try Task.checkCancellation()
-                let input = try AVAudioFile(forReading: file)
-                guard input.processingFormat.sampleRate == rate, input.processingFormat.channelCount == 1,
-                      input.length > 0, input.length < 24000 * 240,
-                      let buffer = AVAudioPCMBuffer(pcmFormat: input.processingFormat, frameCapacity: AVAudioFrameCount(input.length))
-                else { throw ReaderIssue("Unexpected voice format.") }
-                try input.read(into: buffer)
-                guard let samples = buffer.floatChannelData?[0] else { throw Importer.invalid }
-                let total = Int(buffer.frameLength)
-                var first = 0, last = total
-                while first < last && abs(samples[first]) < 0.001 { first += 1 }
-                while last > first && abs(samples[last - 1]) < 0.001 { last -= 1 }
-                guard last > first else { throw ReaderIssue("Empty speech response.") }
-                first = max(0, first - 1200)
-                last = min(total, last + 2400)
-                starts.append(Double(output.framePosition) / rate)
-                let frames = last - first
-                if first > 0 { memmove(samples, samples.advanced(by: first), frames * MemoryLayout<Float>.size) }
-                buffer.frameLength = AVAudioFrameCount(frames)
+                let buffer = try trimmedAudio(file)
+                starts.append(Double(writtenFrames) / rate)
                 try output.write(from: buffer)
+                writtenFrames += Int64(buffer.frameLength)
             }
         }
         try Task.checkCancellation()
+        // Reopen after the encoder has finalized the M4A container. Encoders
+        // can buffer packets, so passage times use the submitted PCM frames.
+        let check = try AVAudioFile(forReading: temporary)
+        guard check.fileFormat.streamDescription.pointee.mFormatID == kAudioFormatMPEG4AAC,
+              check.fileFormat.sampleRate == rate,
+              abs(check.length - writtenFrames) <= 4096 else {
+            throw ReaderIssue("Could not verify the chapter audio.")
+        }
         let manager = FileManager.default
         try manager.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: temporary.path)
         if manager.fileExists(atPath: destination.path) {
@@ -226,4 +327,10 @@ extension SpeechFiles {
         }
         try JSONEncoder().encode(starts).write(to: destination.appendingPathExtension("json"), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
+}
+
+
+enum PlaybackSource {
+    case track(ChapterAudio)
+    case passage(Data)
 }

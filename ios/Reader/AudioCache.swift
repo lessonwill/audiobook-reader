@@ -1,0 +1,235 @@
+import SwiftUI
+
+// The job belongs to the library, not to the active reader or a sheet.
+@MainActor
+final class AudioCache: ObservableObject {
+    @Published private(set) var bookID = ""
+    @Published private(set) var title = ""
+    @Published private(set) var voice = ""
+    @Published private(set) var step = ""
+    @Published private(set) var total = 0
+    @Published private(set) var completed = Set<Int>()
+    @Published private(set) var failures: [Int: String] = [:]
+    @Published private(set) var running = false
+    private var job: Task<Void, Never>?
+
+    static func render(_ book: Book, index: Int, voice: String, offset: Int = 0,
+                       progress: (String) -> Void) async throws {
+        let speech = SpeechFiles.shared
+        let passages = book.chapters[index].passages
+        let staging = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { Task { await speech.discardStaging(staging) } }
+        var files = [URL?](repeating: nil, count: passages.count)
+        var done = 0
+        // Prioritize unread passages when resuming halfway through a chapter.
+        for i in Array(offset..<passages.count) + Array(0..<offset) {
+            try Task.checkCancellation()
+            progress("Chapter \(index + 1) · Passage \(done + 1) of \(passages.count)")
+            files[i] = try await speech.clip(passages[i], voice: voice, staging: staging)
+            done += 1
+        }
+        try Task.checkCancellation()
+        progress("Assembling chapter \(index + 1)...")
+        try await speech.assemble(book: book.id, chapter: index, voice: voice,
+                                  files: files.compactMap { $0 })
+    }
+
+    func stop() {
+        job?.cancel()
+        step = "Stopping..."
+    }
+
+    func start(_ book: Book, voice: String, chapters: Set<Int>) {
+        let queue = book.chapters.indices.filter { chapters.contains($0) }
+        guard !running, !queue.isEmpty else { return }
+        bookID = book.id
+        title = book.title
+        self.voice = voice
+        total = queue.count
+        completed = []
+        failures = [:]
+        running = true
+        step = "Preparing..."
+        job = Task {
+            defer {
+                running = false
+                job = nil
+            }
+            let speech = SpeechFiles.shared
+            for index in queue {
+                if Task.isCancelled { break }
+                let chapter = book.chapters[index]
+                do {
+                    if await speech.prepared(book: book.id, chapter: index, voice: voice, count: chapter.passages.count) == nil {
+                        try await Self.render(book, index: index, voice: voice) { self.step = $0 }
+                    }
+                    completed.insert(index)
+                } catch {
+                    if Task.isCancelled { break }
+                    failures[index] = error.localizedDescription
+                    if (error as NSError).code == NSFileWriteOutOfSpaceError ||
+                        (error as? URLError)?.code == .notConnectedToInternet { break }
+                }
+            }
+            step = Task.isCancelled ? "Stopped" : failures.isEmpty ? "Complete" : "Incomplete"
+        }
+    }
+}
+
+struct AudioCacheLink: View {
+    @ObservedObject var cache: AudioCache
+    @EnvironmentObject var audio: Playback
+
+    var body: some View {
+        NavigationLink {
+            List {
+                if cache.running {
+                    Section {
+                        Text(cache.title).font(.headline)
+                        Text(cache.step).font(.subheadline)
+                        ProgressView(value: Double(cache.completed.count + cache.failures.count), total: Double(cache.total))
+                        Button("Stop caching", role: .cancel) { cache.stop() }
+                    }
+                }
+                Section("Choose a book") {
+                    if audio.shelf.isEmpty { Text("Import or download a book first.").foregroundStyle(.secondary) }
+                    ForEach(audio.shelf) { entry in
+                        NavigationLink {
+                            BookCacheView(entry: entry, cache: cache)
+                        } label: {
+                            VStack(alignment: .leading) {
+                                Text(entry.title).font(.headline)
+                                Text("\(entry.chapters) chapters").font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Audio cache")
+        } label: {
+            Label("Audio cache", systemImage: "arrow.down.circle.fill")
+            if cache.running {
+                Spacer()
+                Text("\(cache.completed.count) / \(cache.total)").font(.caption).monospacedDigit()
+            }
+        }
+    }
+}
+
+private struct BookCacheView: View {
+    let entry: ShelfEntry
+    @ObservedObject var cache: AudioCache
+    @EnvironmentObject var audio: Playback
+    @State private var book: Book?
+    @State private var voice = ""
+    @State private var ready = Set<Int>()
+    @State private var selected = Set<Int>()
+    @State private var loading = true
+    @State private var problem = ""
+    @State private var confirmAll = false
+
+    private var matching: Bool { cache.bookID == entry.id && cache.voice == voice }
+    private var missing: Set<Int> { Set(0..<entry.chapters).subtracting(ready) }
+
+    var body: some View {
+        List {
+            if let book {
+                Section {
+                    Picker("Voice", selection: $voice) {
+                        ForEach(Playback.voices.indices.dropFirst(), id: \.self) { i in
+                            Text(Playback.labels[i]).tag(Playback.voices[i])
+                        }
+                    }.disabled(cache.running)
+                    if voice != audio.voice {
+                        Text("Select the same voice in reading settings for offline playback.").font(.footnote)
+                    }
+                    if loading {
+                        ProgressView("Checking audio...")
+                    } else {
+                        Text("\(ready.count) of \(book.chapters.count) chapters on device")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    }
+                } header: { Text(entry.title) }
+                footer: { Text("Caching sends the chosen text to the cloud voice service. New chapters use about 29 MB per hour. Keep the app open while caching.") }
+
+                if matching && !loading {
+                    Section {
+                        Text("\(cache.step) · \(cache.completed.count) of \(cache.total) saved")
+                        if cache.running {
+                            ProgressView(value: Double(cache.completed.count + cache.failures.count), total: Double(cache.total))
+                            Button("Stop caching", role: .cancel) { cache.stop() }
+                        } else if !cache.failures.isEmpty {
+                            Button("Retry failed (\(cache.failures.count))") {
+                                begin(book, indexes: Set(cache.failures.keys))
+                            }
+                        }
+                    }
+                }
+                if !loading && !cache.running && !missing.isEmpty {
+                    Section {
+                        Button("Cache selected (\(selected.count))") { begin(book, indexes: selected) }
+                            .disabled(selected.isEmpty)
+                        Button("Cache entire book") { confirmAll = true }
+                    }
+                }
+                Section("Chapters") {
+                    ForEach(book.chapters.indices, id: \.self) { i in
+                        Button {
+                            if !selected.insert(i).inserted { selected.remove(i) }
+                        } label: {
+                            HStack {
+                                Image(systemName: ready.contains(i) ? "checkmark.circle.fill" :
+                                        selected.contains(i) ? "checkmark.square.fill" : "square")
+                                VStack(alignment: .leading) {
+                                    Text(book.chapters[i].title).lineLimit(2)
+                                    if ready.contains(i) {
+                                        Text("Cached").font(.caption)
+                                    } else if matching, let reason = cache.failures[i] {
+                                        Text(reason).font(.caption).foregroundStyle(.red)
+                                    }
+                                }
+                            }
+                        }.disabled(ready.contains(i) || cache.running || loading)
+                    }
+                }
+            } else if !problem.isEmpty {
+                Text(problem).foregroundStyle(.red)
+            } else {
+                ProgressView("Loading book...")
+            }
+        }
+        .navigationTitle("Audio cache")
+        .navigationBarTitleDisplayMode(.inline)
+        .task {
+            do {
+                let loaded = try await audio.bookForCache(entry)
+                book = loaded
+                voice = cache.bookID == entry.id ? cache.voice : audio.cloud ? audio.voice : Playback.voices[1]
+            } catch { problem = error.localizedDescription }
+        }
+        .task(id: voice) {
+            guard let book, !voice.isEmpty else { return }
+            loading = true
+            ready = []
+            selected = []
+            let cached = await SpeechFiles.shared.cachedChapters(book: book, voice: voice)
+            guard !Task.isCancelled else { return }
+            ready = cached
+            loading = false
+        }
+        .onChange(of: cache.completed) { chapters in
+            if matching { ready.formUnion(chapters) }
+        }
+        .confirmationDialog("Cache \(missing.count) remaining chapters?", isPresented: $confirmAll, titleVisibility: .visible) {
+            Button("Cache entire book") { if let book { begin(book, indexes: missing) } }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This can use significant data and storage. Already cached chapters will be skipped.")
+        }
+    }
+
+    private func begin(_ book: Book, indexes: Set<Int>) {
+        selected = []
+        cache.start(book, voice: voice, chapters: indexes.intersection(missing))
+    }
+}

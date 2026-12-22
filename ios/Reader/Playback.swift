@@ -15,12 +15,17 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
     @Published private(set) var position = Position()
     @Published private(set) var playing = false
     @Published private(set) var buffering = false
-    @Published private(set) var preparing: String?
+    let cache = AudioCache()
     @Published var message: String?
     @Published var rate = 1.0
     @Published var voice = "Device"
     @Published var sleep = 0
-    @Published var autoNext = true
+    @Published var autoNext = true {
+        didSet {
+            defaults.set(autoNext, forKey: "autoNext")
+            if oldValue != autoNext { refreshPlan() }
+        }
+    }
     @Published var importing = false
 
     static let voices = ["Device", "zh-CN-XiaoxiaoNeural", "zh-CN-YunxiNeural", "zh-CN-YunjianNeural"]
@@ -30,12 +35,19 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
     private let speech = AVSpeechSynthesizer()
     private var spoken: AVSpeechUtterance?
     private var player: AVAudioPlayer?
-    @Published private(set) var continuous = false
     private var track: ChapterAudio?
     private var trackTick: Timer?
     private var request: Task<Void, Never>?
     private var preload: Task<Void, Never>?
-    private var prepare: Task<Void, Never>?
+    private var readAhead: Task<Void, Never>?
+    private var planID = 0
+    private struct NextAudio {
+        let cursor: Position
+        let player: AVAudioPlayer
+        let track: ChapterAudio?
+        var scheduled = false
+    }
+    private var pending: NextAudio?
     private var tick: Timer?
     private var interrupted = false
     private var deadline: Date?
@@ -52,6 +64,7 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
         }
         if let saved = defaults.string(forKey: "voice"), Self.voices.contains(saved) { voice = saved }
         if defaults.double(forKey: "rate") > 0 { rate = defaults.double(forKey: "rate") }
+        if let saved = defaults.object(forKey: "autoNext") as? Bool { autoNext = saved }
         speech.delegate = self
         speech.usesApplicationAudioSession = true
         let notifications = NotificationCenter.default
@@ -111,7 +124,6 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
     private func select(_ next: Book) {
         save()
         reset()
-        cancelDownload()
         book = nil
         position = Position()
         book = next
@@ -120,12 +132,37 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
             position = p
         }
         updateMetadata()
+        warmConnection()
+    }
+
+    private func warmConnection() {
+        guard cloud, let book else { return }
+        let cursor = position, voice = self.voice
+        Task {
+            // Open the TLS connection without uploading text before the user taps Play.
+            let ready = await SpeechFiles.shared.prepared(book: book.id, chapter: cursor.chapter,
+                                                        voice: voice, count: book.chapters[cursor.chapter].passages.count)
+            if ready == nil {
+                var request = URLRequest(url: Cloud.site.appendingPathComponent("api/voices"))
+                request.httpMethod = "HEAD"
+                request.timeoutInterval = 4
+                _ = try? await Cloud.speechSession.data(for: request)
+            }
+        }
+    }
+
+    func bookForCache(_ item: ShelfEntry) async throws -> Book {
+        if let book, book.id == item.id { return book }
+        let file = path(item.id)
+        return try await Task.detached {
+            try JSONDecoder().decode(Book.self, from: Data(contentsOf: file))
+        }.value
     }
 
     func delete(_ item: ShelfEntry) {
+        if cache.running && cache.bookID == item.id { cache.stop() }
         if book?.id == item.id {
             reset()
-            cancelDownload()
             book = nil
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         }
@@ -170,7 +207,9 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
     }
 
     func setTimer(_ minutes: Int) {
+        let previous = sleep
         sleep = minutes
+        if (previous == -1) != (minutes == -1) { refreshPlan() }
         deadline = minutes > 0 ? Date().addingTimeInterval(Double(minutes * 60)) : nil
     }
 
@@ -184,10 +223,12 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
             startTimer()
             if let player {
                 guard player.play() else { throw ReaderIssue("Could not resume audio.") }
+                planNext()
+                prepareWindow()
             } else if spoken != nil && speech.isPaused {
                 if !speech.continueSpeaking() { restart() }
             } else if cloud {
-                loadAudio(chapter.passages[position.passage])
+                loadAudio()
             } else {
                 let text = chapter.passages[position.passage]
                 let utterance = AVSpeechUtterance(string: text)
@@ -201,10 +242,29 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
         } catch { fail(error) }
     }
 
-    private func loadAudio(_ text: String) {
-        let voice = self.voice
-        guard let book, let chapter else { return }
-        let index = position.chapter
+    private func makeAudio(_ source: PlaybackSource, at cursor: Position) throws -> NextAudio {
+        let audio: AVAudioPlayer
+        let ready: ChapterAudio?
+        switch source {
+        case .track(let chapter):
+            ready = chapter
+            audio = try AVAudioPlayer(contentsOf: chapter.file)
+        case .passage(let data):
+            ready = nil
+            audio = try AVAudioPlayer(data: data)
+        }
+        audio.delegate = self
+        audio.enableRate = true
+        audio.rate = Float(rate)
+        let start = (ready?.starts[cursor.passage] ?? 0) + cursor.seconds
+        if start > 0 && start < audio.duration { audio.currentTime = start }
+        guard audio.prepareToPlay() else { throw ReaderIssue("Cannot prepare audio.") }
+        return NextAudio(cursor: cursor, player: audio, track: ready)
+    }
+
+    private func loadAudio() {
+        guard let book else { return }
+        let cursor = position, voice = self.voice
         let current = generation
         buffering = true
         backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Prepare narration") { [weak self] in
@@ -214,33 +274,32 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
         }
         request = Task { [weak self] in
             do {
-                let ready = await SpeechFiles.shared.prepared(book: book.id, chapter: index, voice: voice, count: chapter.passages.count)
-                let url: URL
-                if let ready { url = ready.file }
-                else { url = try await SpeechFiles.shared.clip(text, voice: voice) }
+                let source = try await SpeechFiles.shared.playback(book: book, at: cursor, voice: voice)
                 guard let self, current == self.generation, !Task.isCancelled else { return }
-                let audio = try AVAudioPlayer(contentsOf: url)
-                audio.delegate = self
-                audio.enableRate = true
-                audio.rate = Float(self.rate)
-                let start = (ready?.starts[self.position.passage] ?? 0) + self.position.seconds
-                if start > 0 && start < audio.duration { audio.currentTime = start }
-                self.track = ready
-                self.continuous = ready != nil
-                if ready != nil {
-                    self.startTrackUpdates()
-                }
-                self.player = audio
-                guard audio.play() else { throw ReaderIssue("Cannot play this file.") }
-                self.buffering = false
-                self.endBackgroundTask()
-                self.updateMetadata()
-                if ready == nil { self.prefetch() }
+                try self.begin(self.makeAudio(source, at: cursor))
             } catch {
                 guard let self, current == self.generation, !Task.isCancelled else { return }
                 self.fail(error)
             }
         }
+    }
+
+    private func begin(_ next: NextAudio) throws {
+        let crossed = position.chapter != next.cursor.chapter
+        if crossed {
+            readAhead?.cancel()
+            readAhead = nil
+        }
+        position = next.cursor
+        track = next.track
+        player = next.player
+        if !next.scheduled && !next.player.play() { throw ReaderIssue("Cannot play this file.") }
+        buffering = false
+        endBackgroundTask()
+        startTrackUpdates()
+        updateMetadata()
+        planNext()
+        prepareWindow()
     }
 
     private func endBackgroundTask() {
@@ -251,8 +310,12 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
     }
 
     private func startTrackUpdates() {
+        trackTick?.invalidate()
         trackTick = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.followTrack() }
+            Task { @MainActor in
+                self?.followTrack()
+                self?.scheduleHandoff()
+            }
         }
     }
 
@@ -265,66 +328,99 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
         }
     }
 
-    private func prefetch() {
-        guard let book else { return }
-        let voice = self.voice
-        var upcoming = Array(book.chapters[position.chapter].passages.dropFirst(position.passage + 1).prefix(2))
-        if autoNext && sleep != -1 && upcoming.count < 2 && position.chapter + 1 < book.chapters.count {
-            upcoming += book.chapters[position.chapter + 1].passages.prefix(2 - upcoming.count)
+    private var following: Position? {
+        guard let book, let chapter else { return nil }
+        if track == nil && position.passage + 1 < chapter.passages.count {
+            return Position(chapter: position.chapter, passage: position.passage + 1)
         }
-        preload = Task {
-            for text in upcoming {
-                if Task.isCancelled { return }
-                _ = try? await SpeechFiles.shared.clip(text, voice: voice)
-            }
+        if autoNext && sleep != -1 && position.chapter + 1 < book.chapters.count {
+            return Position(chapter: position.chapter + 1)
+        }
+        return nil
+    }
+
+    private func dropNext() {
+        planID += 1
+        preload?.cancel()
+        pending?.player.stop()
+        pending = nil
+    }
+
+    private func refreshPlan() {
+        readAhead?.cancel()
+        readAhead = nil
+        dropNext()
+        if playing && player != nil {
+            planNext()
+            prepareWindow()
         }
     }
 
-    func downloadChapter() {
-        guard let chapter, let book, cloud, prepare == nil else { return }
-        let index = position.chapter
-        let voice = self.voice
-        preparing = "Preparing..."
-        prepare = Task { [weak self] in
-            defer { if !Task.isCancelled { self?.cancelDownload() } }
-            var files: [URL] = []
-            for (i, text) in chapter.passages.enumerated() {
-                guard !Task.isCancelled else { return }
-                do {
-                    files.append(try await SpeechFiles.shared.clip(text, voice: voice))
-                    guard !Task.isCancelled else { return }
-                    self?.preparing = "\(i + 1) / \(chapter.passages.count)"
-                } catch {
-                    if !Task.isCancelled { self?.message = error.localizedDescription }
-                    return
-                }
-            }
+    // Stage the immediate successor even when the current track is fully cached.
+    private func planNext() {
+        dropNext()
+        guard playing, let book, let cursor = following else { return }
+        let voice = self.voice, ticket = planID
+        preload = Task { [weak self] in
             do {
-                self?.preparing = "Assembling..."
-                try await SpeechFiles.shared.assemble(book: book.id, chapter: index, voice: voice, files: files)
-                guard !Task.isCancelled, let self else { return }
-                if self.player != nil && !self.continuous {
-                    let active = self.playing
-                    self.position.seconds = self.player?.currentTime ?? 0
-                    self.reset()
-                    if active { self.play() }
-                }
-                self.message = "Full chapter ready. You can lock the screen during playback."
+                let source = try await SpeechFiles.shared.playback(book: book, at: cursor, voice: voice)
+                guard let self, self.planID == ticket, self.playing, !Task.isCancelled else { return }
+                self.pending = try self.makeAudio(source, at: cursor)
+                self.scheduleHandoff()
             } catch {
-                if !Task.isCancelled { self?.message = error.localizedDescription }
+                // A missed preload is retried by ordinary foreground playback.
             }
         }
     }
 
-    func cancelDownload() {
-        prepare?.cancel()
-        prepare = nil
-        preparing = nil
+    private func scheduleHandoff() {
+        guard playing, let player, player.isPlaying, let next = pending, !next.scheduled else { return }
+        let remaining = (player.duration - player.currentTime) / Double(player.rate)
+        guard remaining > 0.06, remaining < 2 else { return }
+        pending?.scheduled = next.player.play(atTime: player.deviceCurrentTime + remaining)
+    }
+
+    // Never block first play on a chapter download. Keep one book/voice window
+    // alive across normal passage transitions, and discard it on navigation.
+    private func prepareWindow() {
+        guard readAhead == nil, let book, let chapter, playing, cloud else { return }
+        let index = position.chapter, offset = position.passage, voice = self.voice
+        let canContinue = autoNext && sleep != -1 && index + 1 < book.chapters.count
+        let end = canContinue ? index + 1 : index
+        let indices = Array(index...end)
+        readAhead = Task(priority: .utility) { [weak self] in
+            for i in indices {
+                if Task.isCancelled { return }
+                let part = book.chapters[i]
+                let existing = await SpeechFiles.shared.prepared(book: book.id, chapter: i, voice: voice, count: part.passages.count)
+                if existing != nil { continue }
+                if i == index && self?.track != nil { continue }
+                if self?.cache.running == true && self?.cache.bookID == book.id && self?.cache.voice == voice { continue }
+                for attempt in 0..<2 {
+                    do {
+                        try Task.checkCancellation()
+                        let first = i == index ? min(offset, chapter.passages.count - 1) : 0
+                        try await AudioCache.render(book, index: i, voice: voice, offset: first) { _ in }
+                        guard !Task.isCancelled, let self else { return }
+                        // Promote a completed track at a passage boundary, never mid-word.
+                        if self.playing && self.following?.chapter == i && self.pending?.scheduled != true &&
+                            (self.player?.duration ?? 0) - (self.player?.currentTime ?? 0) > 2 {
+                            self.planNext()
+                        }
+                        break
+                    } catch {
+                        if Task.isCancelled || attempt == 1 { return }
+                        try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    }
+                }
+            }
+        }
     }
 
     func pause() {
         guard playing else { return }
         playing = false
+        refreshPlan()
         tick?.invalidate()
         if let player { player.pause() }
         followTrack()
@@ -343,12 +439,13 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
         generation += 1
         tick?.invalidate()
         request?.cancel()
-        preload?.cancel()
+        dropNext()
+        readAhead?.cancel()
+        readAhead = nil
         endBackgroundTask()
         trackTick?.invalidate()
         trackTick = nil
         track = nil
-        continuous = false
         player?.stop()
         player = nil
         spoken = nil
@@ -375,12 +472,12 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
         if chapter == position.chapter, let track, let player {
             position = Position(chapter: chapter, passage: passage)
             player.currentTime = track.starts[passage]
+            planNext()
             if resume && !playing { play() }
             save()
             updateMetadata()
             return
         }
-        if chapter != position.chapter { cancelDownload() }
         reset()
         position = Position(chapter: chapter, passage: passage)
         save()
@@ -392,6 +489,7 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
     private func seek(to time: Double) {
         guard let player else { return }
         player.currentTime = max(0, min(time, player.duration))
+        planNext()
         followTrack()
         save()
         updateMetadata()
@@ -439,7 +537,16 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
     nonisolated func audioPlayerDidFinishPlaying(_ audio: AVAudioPlayer, successfully success: Bool) {
         Task { @MainActor [weak self, weak audio] in
             guard let self, let audio, self.player === audio else { return }
-            if success { self.advance() } else { self.fail(ReaderIssue("Playback was interrupted.")) }
+            guard success else { self.fail(ReaderIssue("Playback was interrupted.")); return }
+            if self.playing, let queued = self.pending, queued.cursor == self.following {
+                self.pending = nil
+                do {
+                    try self.begin(queued)
+                    self.save()
+                } catch { self.fail(error) }
+            } else {
+                self.advance()
+            }
         }
     }
 
@@ -460,18 +567,18 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
     func chooseVoice(_ name: String) {
         guard voice != name else { return }
         let active = playing
-        cancelDownload()
         reset()
         voice = name
         position.seconds = 0
         defaults.set(name, forKey: "voice")
-        if active { play() }
+        if active { play() } else { warmConnection() }
     }
 
     func speed(_ value: Double) {
         rate = value
         defaults.set(rate, forKey: "rate")
         player?.rate = Float(value)
+        if player != nil { planNext() }
         if playing && !cloud { restart() }
         updateMetadata()
     }
