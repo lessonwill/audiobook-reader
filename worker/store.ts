@@ -1,4 +1,4 @@
-/** R2 存储访问层。单用户，所以不需要在 key 里带用户前缀。 */
+/** R2 存储访问层。原账号使用根目录，新账号使用独立前缀。 */
 import { mergeBookState, mergeSettings, stateChanged } from '../src/lib/cloudMerge'
 import type {
   CloudBookState,
@@ -52,8 +52,8 @@ export function validHash(h: string): boolean {
 export const MAX_BOOK_BYTES = 50 * 1024 * 1024
 
 /** 文件传上来后，把该书状态标记为已上云，好让别的设备知道能下载了 */
-export async function markUploaded(bucket: R2Bucket, hash: string): Promise<void> {
-  const key = KEY.state(hash)
+export async function markUploaded(bucket: R2Bucket, hash: string, prefix = ''): Promise<void> {
+  const key = prefix + KEY.state(hash)
   const state = await readJson<CloudBookState>(bucket, key)
   if (!state) return // 状态会在下次同步时补齐
   if (state.meta.uploaded) return
@@ -64,11 +64,11 @@ export async function markUploaded(bucket: R2Bucket, hash: string): Promise<void
   })
 }
 
-async function listStateKeys(bucket: R2Bucket): Promise<string[]> {
+async function listStateKeys(bucket: R2Bucket, prefix: string): Promise<string[]> {
   const keys: string[] = []
   let cursor: string | undefined
   do {
-    const page = await bucket.list({ prefix: STATE_PREFIX, cursor })
+    const page = await bucket.list({ prefix: prefix + STATE_PREFIX, cursor })
     for (const o of page.objects) keys.push(o.key)
     cursor = page.truncated ? page.cursor : undefined
   } while (cursor)
@@ -79,13 +79,13 @@ async function listStateKeys(bucket: R2Bucket): Promise<string[]> {
  * 一次往返完成同步：把客户端推上来的状态与云端合并写回，
  * 再把合并后的全量状态返回，两边随之收敛。
  */
-export async function sync(bucket: R2Bucket, payload: SyncPayload): Promise<SyncResult> {
+export async function sync(bucket: R2Bucket, payload: SyncPayload, prefix = ''): Promise<SyncResult> {
   /* 设置 */
-  let settings = await readJson<CloudSettings>(bucket, KEY.settings)
+  let settings = await readJson<CloudSettings>(bucket, prefix + KEY.settings)
   if (payload.settings) {
     const merged = mergeSettings(settings, payload.settings)
     if (merged && JSON.stringify(merged) !== JSON.stringify(settings)) {
-      await writeJson(bucket, KEY.settings, merged)
+      await writeJson(bucket, prefix + KEY.settings, merged)
     }
     settings = merged
   }
@@ -94,7 +94,7 @@ export async function sync(bucket: R2Bucket, payload: SyncPayload): Promise<Sync
   const touched = new Set<string>()
   for (const incoming of payload.books ?? []) {
     if (!validHash(incoming.hash)) continue
-    const key = KEY.state(incoming.hash)
+    const key = prefix + KEY.state(incoming.hash)
     const existing = await readJson<CloudBookState>(bucket, key)
     const merged = mergeBookState(existing, incoming)
     if (merged && stateChanged(existing, merged)) await writeJson(bucket, key, merged)
@@ -103,7 +103,7 @@ export async function sync(bucket: R2Bucket, payload: SyncPayload): Promise<Sync
 
   /* 返回全量，客户端据此补齐本地缺的部分 */
   const books: CloudBookState[] = []
-  for (const key of await listStateKeys(bucket)) {
+  for (const key of await listStateKeys(bucket, prefix)) {
     const s = await readJson<CloudBookState>(bucket, key)
     if (s) books.push(s)
   }

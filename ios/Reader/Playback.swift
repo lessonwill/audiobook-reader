@@ -78,13 +78,13 @@ final class Playback: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeec
 
     private func path(_ id: String) -> URL { root.appendingPathComponent(id + ".json") }
 
-    func install(_ newBook: Book) throws {
+    func install(_ newBook: Book, openAfterImport: Bool = true) throws {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         try JSONEncoder().encode(newBook).write(to: path(newBook.id), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         shelf.removeAll { $0.id == newBook.id }
         shelf.insert(ShelfEntry(id: newBook.id, title: newBook.title, chapters: newBook.chapters.count), at: 0)
         defaults.set(try JSONEncoder().encode(shelf), forKey: "shelf")
-        select(newBook)
+        if openAfterImport { select(newBook) }
     }
 
     func importFile(_ url: URL) async {

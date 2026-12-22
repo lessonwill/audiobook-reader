@@ -32,7 +32,7 @@ function hex(buf: ArrayBuffer): string {
 }
 
 /** 时间恒定比较，避免通过响应时间旁路猜测 */
-function timingSafeEqual(a: string, b: string): boolean {
+export function timingSafeEqual(a: string, b: string): boolean {
   if (a.length !== b.length) return false
   let diff = 0
   for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i)
@@ -65,6 +65,7 @@ async function hmacKey(secret: string): Promise<CryptoKey> {
 
 export interface SessionPayload {
   user: string
+  scope?: string
   exp: number
 }
 

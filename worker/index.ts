@@ -4,6 +4,7 @@
  * 静态资源由 assets 绑定直接命中，不会进到这里；只有 /api/* 会走 Worker。
  * 出站访问微软由 Cloudflare 边缘发起，不受访问者所在网络的影响。
  */
+import { accountId, emailAddress, emailRegistration, userKey, type RegistrationEnv } from './emailRegistration'
 import type { AuthStatus, SyncPayload } from '../src/lib/cloudTypes'
 import { sanitizeForSpeech, splitLangRuns } from '../src/lib/segment'
 import {
@@ -40,10 +41,8 @@ import {
   type SynthRun,
 } from './edge-tts'
 
-interface Env {
+interface Env extends RegistrationEnv {
   ASSETS: { fetch: (req: Request) => Promise<Response> }
-  BUCKET: R2Bucket
-  AUTH_SECRET: string
 }
 
 /** 合成后的音频按内容缓存，同一句重听、多人读同一本书都不必再合成 */
@@ -303,19 +302,31 @@ const VALID_USERNAME = /^[A-Za-z0-9_.@-]{2,64}$/
 /** 客户端 PBKDF2 的输出，64 位十六进制 */
 const VALID_DK = /^[0-9a-f]{64}$/
 
-async function currentUser(req: Request, env: Env): Promise<string | null> {
+async function currentUser(req: Request, env: Env) {
   const payload = await verifySession(readCookie(req, SESSION_COOKIE), env.AUTH_SECRET)
-  return payload?.user ?? null
+  if (!payload?.user) return null
+  if (payload.scope === undefined) return { name: payload.user, prefix: '' }
+  if (!validHash(payload.scope)) return null
+  return { name: payload.user, prefix: `libraries/${payload.scope}/` }
 }
 
 async function handleAuth(req: Request, env: Env, path: string): Promise<Response> {
+  async function signedIn(user: string, scope?: string) {
+    const token = await signSession({ user, scope, exp: sessionExpiry() }, env.AUTH_SECRET)
+    return json({ user }, 200, { 'Set-Cookie': sessionCookie(token) })
+  }
+
+  if (path === '/api/auth/email/code' || path === '/api/auth/email/register') {
+    return emailRegistration(req, env, path, signedIn)
+  }
+
   if (path === '/api/auth/status') {
     const stored = await readJson<StoredUser>(env.BUCKET, KEY.user)
     const status: AuthStatus = {
       registered: !!stored,
-      user: await currentUser(req, env),
+      user: (await currentUser(req, env))?.name ?? null,
     }
-    return json(status)
+    return json({ ...status, emailRegistration: !!env.REGISTRATION_MAILER }, 200, { 'Cache-Control': 'no-store' })
   }
 
   if (path === '/api/auth/logout') {
@@ -335,7 +346,8 @@ async function handleAuth(req: Request, env: Env, path: string): Promise<Respons
   }
   const username = (body.username ?? '').trim()
   const dk = (body.dk ?? '').trim()
-  if (!VALID_USERNAME.test(username)) return json({ error: '用户名格式不合法' }, 400)
+  const email = emailAddress(username)
+  if (!VALID_USERNAME.test(username) && !email) return json({ error: '用户名格式不合法' }, 400)
   if (!VALID_DK.test(dk)) return json({ error: '凭据格式不合法' }, 400)
 
   const stored = await readJson<StoredUser>(env.BUCKET, KEY.user)
@@ -353,6 +365,16 @@ async function handleAuth(req: Request, env: Env, path: string): Promise<Respons
     await writeJson(env.BUCKET, KEY.user, user)
     const token = await signSession({ user: username, exp: sessionExpiry() }, env.AUTH_SECRET)
     return json({ user: username }, 200, { 'Set-Cookie': sessionCookie(token) })
+  }
+
+  if (email && stored?.username.toLowerCase() !== email) {
+    const id = await accountId(email)
+    const user = await readJson<StoredUser>(env.BUCKET, userKey(id))
+    if (!user || user.username !== email || await credentialDigest(dk, user.salt) !== user.digest) {
+      await slowDown()
+      return json({ error: 'Invalid account or password.' }, 401)
+    }
+    return signedIn(email, id)
   }
 
   // 登录
@@ -375,7 +397,7 @@ async function handleBook(req: Request, env: Env, hash: string): Promise<Respons
   const user = await currentUser(req, env)
   if (!user) return json({ error: '未登录' }, 401)
   if (!validHash(hash)) return json({ error: '书籍 id 不合法' }, 400)
-  const key = KEY.book(hash)
+  const key = user.prefix + KEY.book(hash)
 
   if (req.method === 'GET') {
     const obj = await env.BUCKET.get(key)
@@ -384,8 +406,7 @@ async function handleBook(req: Request, env: Env, hash: string): Promise<Respons
       headers: {
         'Content-Type': 'application/octet-stream',
         'Content-Length': String(obj.size),
-        // 内容寻址，文件永不变
-        'Cache-Control': 'private, max-age=31536000, immutable',
+        'Cache-Control': 'private, no-store',
       },
     })
   }
@@ -397,13 +418,13 @@ async function handleBook(req: Request, env: Env, hash: string): Promise<Respons
     }
     if (await env.BUCKET.head(key)) {
       // 内容寻址：同样的哈希必然是同一份文件，直接秒传
-      await markUploaded(env.BUCKET, hash)
+      await markUploaded(env.BUCKET, hash, user.prefix)
       return json({ ok: true, deduped: true })
     }
     if (!req.body) return json({ error: '请求体为空' }, 400)
     // 交给 R2 校验 SHA-256：我们自己算会超出 10ms CPU 限制
     await env.BUCKET.put(key, req.body, { sha256: hash })
-    await markUploaded(env.BUCKET, hash)
+    await markUploaded(env.BUCKET, hash, user.prefix)
     return json({ ok: true, deduped: false })
   }
 
@@ -426,7 +447,7 @@ async function handleSync(req: Request, env: Env): Promise<Response> {
   } catch {
     return json({ error: '请求体不是合法 JSON' }, 400)
   }
-  return json(await sync(env.BUCKET, payload))
+  return json(await sync(env.BUCKET, payload, user.prefix))
 }
 
 /* ------------------------------------------------------------------- 入口 */
